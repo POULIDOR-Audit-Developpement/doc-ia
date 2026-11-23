@@ -9,8 +9,8 @@
 //! - [`AppState::cfg`] : config métier DOCIA ([`crate::config::Config`],
 //!   extras uniquement — la config socle reste dans le socle) ;
 //! - [`AppState::temp_paths`] : chemins des fichiers sources en attente
-//!   (analysis_id → path, rempli par la route POST Task 8, CONSOMMÉ au
-//!   claim du worker — ruling D-② du dispatch Lot D) ;
+//!   (analysis_id → path, rempli par la route POST Task 8 ; LU au claim du
+//!   worker, retiré à l'état terminal — ruling D-③ du fix round 1) ;
 //! - [`AppState::semaphore`] : borne de concurrence des analyses
 //!   (`DOCIA_MAX_CONCURRENT_ANALYSES`, défaut 1 — ruling 3). La Task 8
 //!   ajoutera le champ `processor` au même endroit.
@@ -31,9 +31,11 @@ pub struct AppState {
     /// Config métier DOCIA (extras uniquement).
     pub cfg: Arc<Config>,
     /// analysis_id → chemin du fichier source temporaire en attente de
-    /// traitement. L'entrée est retirée par le worker AU CLAIM : le fichier
-    /// appartient alors au processeur (copie dans son propre TempDir,
-    /// purgé en fin de traitement, y compris en erreur).
+    /// traitement. Le claim CLONE l'entrée (le processeur travaille sur sa
+    /// propre copie : la source survit aux attempts intermédiaires et le
+    /// retry re-copie — ruling D-③) ; l'entrée est retirée quand l'analyse
+    /// atteint un état terminal (done / skipped / error après épuisement
+    /// des retries). Remplie par la route POST (Task 8).
     pub temp_paths: Mutex<HashMap<String, PathBuf>>,
     /// Analyses simultanées autorisées (défaut 1 en v1 CPU, spec §13) —
     /// un permis acquis par traitement, côté [`crate::worker::run_once`].

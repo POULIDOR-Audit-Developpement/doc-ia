@@ -7,15 +7,19 @@
 //!
 //! - happy path : `run_once` + StubProcessor Ok → analysis `done`,
 //!   `result` JSONB persisté (texte + classification + champs), job `done`,
-//!   entrée `temp_paths` consommée au claim ;
+//!   entrée `temp_paths` retirée à l'état terminal ;
+//! - ruling D-③ (fix round 1) : le claim CLONE l'entrée `temp_paths` —
+//!   la source SURVIT aux attempts intermédiaires ; un échec transitoire
+//!   (attempt 1) suivi d'un succès (attempt 2) converge `done` sur le
+//!   MÊME fichier (et NON `fichier_source_introuvable`) ;
+//! - 3 échecs → job `error` + analysis `error` (backoff `attempts × 10 s`)
+//!   ET entrée `temp_paths` retirée (état terminal) ;
 //! - entrée `temp_paths` absente au claim → job `error` + analysis `error`
-//!   `fichier_source_introuvable` (ruling D-② du dispatch Lot D) ;
-//! - Err processeur → retry standard : `attempts=1`, `next_attempt_at`
-//!   futur, analysis toujours `running` ; 3 échecs → job `error`,
-//!   analysis `error` (backoff `attempts × 10 s`) ;
-//! - panic du processeur → traitée comme `Err` (pas de crash du worker) ;
+//!   `fichier_source_introuvable` (ruling D-② conservé) ;
+//! - panic du processeur → traitée comme `Err` (pas de crash du worker,
+//!   entrée intacte pour le retry) ;
 //! - jobs `running` orphelins d'un crash → resetés `pending` au boot
-//!   (`reset_orphans`) ;
+//!   (`reset_orphans`, entrées `temp_paths` conservées — D-③) ;
 //! - purge rétention : analyses `done` au-delà de
 //!   `DOCIA_RESULT_RETENTION_DAYS` supprimées (jobs liés d'abord — FK sans
 //!   CASCADE), les récentes conservées.
@@ -177,11 +181,10 @@ async fn backdate_job(pool: &PgPool, id: &str) {
         .expect("backdate job");
 }
 
-/// Enregistre la « disponibilité du fichier source » pour une analyse
-/// (simulation de ce que fera la route POST Task 8). Les tests de RETRY
-/// ré-enregistrent entre les tentatives : l'entrée est consommée à CHAQUE
-/// claim (ruling D-②), le mécanisme de retry se teste isolément de la
-/// disponibilité du fichier.
+/// Enregistre le chemin du fichier source pour une analyse (simulation de
+/// ce que fera la route POST Task 8). Ruling D-③ : le claim CLONE l'entrée
+/// — elle survit aux attempts intermédiaires, le retrait n'a lieu qu'à
+/// l'état terminal ; aucun ré-enregistrement entre les tentatives.
 fn register_source(state: &AppState, analysis_id: &str) {
     state
         .temp_paths
@@ -190,12 +193,21 @@ fn register_source(state: &AppState, analysis_id: &str) {
         .insert(analysis_id.to_string(), "/tmp/source-stub.pdf".into());
 }
 
+/// True si l'entrée `temp_paths` existe encore pour l'analyse.
+fn entree_presente(state: &AppState, analysis_id: &str) -> bool {
+    state
+        .temp_paths
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(analysis_id)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn happy_path_done_avec_resultat_et_entree_temp_consommee() {
+async fn happy_path_done_avec_resultat_et_entree_retiree_au_terminal() {
     let Some(bench) = bench().await else { return };
     let (analysis_id, job_id) = ("a-happy", "j-happy");
     insert_analysis(&bench.pool, analysis_id).await;
@@ -223,15 +235,10 @@ async fn happy_path_done_avec_resultat_et_entree_temp_consommee() {
         result["text"].as_str().unwrap_or_default().contains("CONTRAT"),
         "texte extrait persisté dans result, obtenu : {result}"
     );
-    // L'entrée temp_paths est consommée au claim (ruling D-②).
+    // L'entrée temp_paths est retirée à l'état terminal done (D-③).
     assert!(
-        bench
-            .state
-            .temp_paths
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty(),
-        "entrée temp_paths retirée au claim"
+        !entree_presente(&bench.state, analysis_id),
+        "entrée temp_paths retirée à l'état terminal"
     );
     teardown_db(&bench.db_name).await;
 }
@@ -261,7 +268,7 @@ async fn entree_temp_absente_erreur_fichier_source_introuvable() {
 }
 
 #[tokio::test]
-async fn echec_processeur_retry_backoff_puis_erreur_definitive() {
+async fn trois_echecs_erreur_definitive_et_entree_temp_paths_retiree() {
     let Some(bench) = bench().await else { return };
     let (analysis_id, job_id) = ("a-retry", "j-retry");
     insert_analysis(&bench.pool, analysis_id).await;
@@ -269,7 +276,8 @@ async fn echec_processeur_retry_backoff_puis_erreur_definitive() {
     register_source(&bench.state, analysis_id);
     let stub = || Arc::new(StubProcessor { mode: StubMode::Echec }) as Arc<dyn Processor>;
 
-    // 1er échec : attempts=1, re-queue, backoff futur, analysis running.
+    // 1er échec : attempts=1, re-queue, backoff futur, analysis running,
+    // entrée temp_paths INTACTE (D-③ : le retry re-copiera la même source).
     assert!(run_once(&bench.state, stub()).await);
     let (state, attempts, next) = job_row(&bench.pool, job_id).await;
     assert_eq!(state, "pending", "re-queue après échec 1/3");
@@ -279,24 +287,31 @@ async fn echec_processeur_retry_backoff_puis_erreur_definitive() {
         "backoff attempts × 10 s : next_attempt_at futur ({next})"
     );
     assert_eq!(analysis_row(&bench.pool, analysis_id).await.0, "running");
+    assert!(
+        entree_presente(&bench.state, analysis_id),
+        "entrée intacte après l'échec 1 (retry possible)"
+    );
 
-    // 2e échec (backdate pour rejouer sans dormir ; source ré-enregistrée —
-    // l'entrée du 1er claim a été consommée).
+    // 2e échec (backdate pour rejouer sans dormir) : entrée toujours intacte.
     backdate_job(&bench.pool, job_id).await;
-    register_source(&bench.state, analysis_id);
     assert!(run_once(&bench.state, stub()).await);
     let (state, attempts, _) = job_row(&bench.pool, job_id).await;
     assert_eq!(state, "pending");
     assert_eq!(attempts, 2);
     assert_eq!(analysis_row(&bench.pool, analysis_id).await.0, "running");
+    assert!(entree_presente(&bench.state, analysis_id));
 
-    // 3e échec : error définitif, analysis error + message + finished_at.
+    // 3e échec : error définitif, analysis error + message + finished_at,
+    // ET entrée temp_paths retirée (état terminal — D-③).
     backdate_job(&bench.pool, job_id).await;
-    register_source(&bench.state, analysis_id);
     assert!(run_once(&bench.state, stub()).await);
     let (state, attempts, _) = job_row(&bench.pool, job_id).await;
     assert_eq!(state, "error", "3 échecs → job error");
     assert_eq!(attempts, 3);
+    assert!(
+        !entree_presente(&bench.state, analysis_id),
+        "entrée retirée à l'état terminal error"
+    );
     let (status, result, error, finished_at) = analysis_row(&bench.pool, analysis_id).await;
     assert_eq!(status, "error");
     assert_eq!(result, None, "aucun résultat persisté en échec");
@@ -331,36 +346,53 @@ async fn panic_du_processeur_traitee_comme_echec_sans_crash() {
     assert_eq!(attempts, 1);
     assert!(next > chrono::Utc::now());
     assert_eq!(analysis_row(&bench.pool, analysis_id).await.0, "running");
+    // D-③ : l'entrée survit à l'attempt intermédiaire — le retry re-copiera.
+    assert!(entree_presente(&bench.state, analysis_id));
     teardown_db(&bench.db_name).await;
 }
 
 #[tokio::test]
-async fn echec_puis_reclaim_sans_fichier_converge_en_erreur() {
-    // Interplay production des rulings D-② et D-⑤ : après un échec
-    // processeur (retry standard), l'entrée temp_paths du 1er claim a été
-    // consommée — le re-claim tombe sur « fichier_source_introuvable » et
-    // l'analyse converge en `error` (jamais de blocage ni de perte
-    // silencieuse ; message explicite côté app).
+async fn echec_transitoire_puis_succes_converge_done_meme_fichier() {
+    // Sémantique pinée par le ruling D-③ (fix round 1) : l'entrée
+    // temp_paths SURVIT aux attempts intermédiaires — un échec transitoire
+    // (Ollama à froid, spec §10) au attempt 1 suivi d'un succès au attempt 2
+    // converge `done` sur le MÊME fichier (et NON `fichier_source_
+    // introuvable`, qui ne concerne qu'une entrée réellement absente).
     let Some(bench) = bench().await else { return };
-    let (analysis_id, job_id) = ("a-converge", "j-converge");
+    let (analysis_id, job_id) = ("a-transitoire", "j-transitoire");
     insert_analysis(&bench.pool, analysis_id).await;
     insert_job(&bench.pool, job_id, analysis_id).await;
     register_source(&bench.state, analysis_id);
 
-    // Échec processeur → retry standard.
-    let stub = || Arc::new(StubProcessor { mode: StubMode::Echec }) as Arc<dyn Processor>;
-    assert!(run_once(&bench.state, stub()).await);
-    assert_eq!(job_row(&bench.pool, job_id).await.0, "pending");
-
-    // Re-claim après backoff : entrée absente → abandon immédiat.
-    backdate_job(&bench.pool, job_id).await;
-    assert!(run_once(&bench.state, stub()).await);
+    // Attempt 1 : échec transitoire → re-queue, entrée INTACTE.
+    let echec = Arc::new(StubProcessor { mode: StubMode::Echec }) as Arc<dyn Processor>;
+    assert!(run_once(&bench.state, echec).await);
     let (state, attempts, _) = job_row(&bench.pool, job_id).await;
-    assert_eq!(state, "error");
-    assert_eq!(attempts, 1, "l'abandon ne consomme pas de tentative");
-    let (status, _, error, _) = analysis_row(&bench.pool, analysis_id).await;
-    assert_eq!(status, "error");
-    assert_eq!(error.as_deref(), Some("fichier_source_introuvable"));
+    assert_eq!(state, "pending");
+    assert_eq!(attempts, 1);
+    assert!(
+        entree_presente(&bench.state, analysis_id),
+        "entrée intacte après l'échec (le retry re-copiera)"
+    );
+
+    // Attempt 2 (backoff backdaté) : succès sur le MÊME fichier → done.
+    backdate_job(&bench.pool, job_id).await;
+    let succes = Arc::new(StubProcessor { mode: StubMode::Succes }) as Arc<dyn Processor>;
+    assert!(run_once(&bench.state, succes).await);
+    let (status, result, error, finished_at) = analysis_row(&bench.pool, analysis_id).await;
+    assert_eq!(
+        status, "done",
+        "retry converge done, jamais fichier_source_introuvable"
+    );
+    assert_eq!(error, None);
+    assert!(finished_at.is_some());
+    assert_eq!(result.expect("result persisté")["classification"][0]["code"], "contrat");
+    let (state, _, _) = job_row(&bench.pool, job_id).await;
+    assert_eq!(state, "done");
+    assert!(
+        !entree_presente(&bench.state, analysis_id),
+        "entrée retirée à l'état terminal done"
+    );
     teardown_db(&bench.db_name).await;
 }
 
@@ -374,11 +406,18 @@ async fn orphelins_running_resetes_au_boot() {
         .execute(&bench.pool)
         .await
         .expect("INSERT job running");
+    register_source(&bench.state, "a-orphan");
 
     let reset = reset_orphans(&bench.pool).await.expect("reset orphelins");
     assert_eq!(reset, 1);
     let (state, _, _) = job_row(&bench.pool, "j-orphan").await;
     assert_eq!(state, "pending", "orphelin re-claimable après reset");
+    // D-③ : le reset ne purge PAS les entrées temp_paths — le retry au
+    // prochain claim re-copiera le même fichier.
+    assert!(
+        entree_presente(&bench.state, "a-orphan"),
+        "entrée temp_paths conservée au reset des orphelins"
+    );
 
     // Et le reset est rejouable sans effet (boot suivant : rien à reseter).
     let reset = reset_orphans(&bench.pool).await.expect("reset idempotent");

@@ -11,8 +11,9 @@
 //! 2. claim d'UN job ([`claim_job`] : `FOR UPDATE SKIP LOCKED` — deux
 //!    workers concurrents ne prennent JAMAIS le même job) : `state=
 //!    'pending' AND next_attempt_at <= now()`, l'analyse passe `running`
-//!    et l'entrée [`AppState::temp_paths`] est consommée (le chemin du
-//!    fichier source n'existe plus qu'en un exemplaire) ;
+//!    et le chemin source est LU dans [`AppState::temp_paths`] (clone —
+//!    ruling D-③ du fix round 1 : l'entrée n'est retirée qu'à l'état
+//!    terminal) ;
 //! 3. traitement ([`run_once`]) : le [`Processor`] reçoit le chemin,
 //!    retourne texte + propositions ([`ProcessorOutput`]) persistés
 //!    TOUS LES DEUX dans le JSONB `analyses.result` (ruling 5), ou
@@ -256,14 +257,20 @@ async fn process_job(
     analysis_id: &str,
     attempts: i32,
 ) {
-    // 1. Consommation du chemin source (ruling D-② : retiré AU CLAIM).
-    //    Entrée absente = fichier déjà parti (crash entre POST et écriture,
-    //    purge) → abandon SANS retry : le fichier ne réapparaîtra pas.
+    // 1. Lecture du chemin source — ruling D-③ : le claim CLONE l'entrée
+    //    (PAS de retrait) ; la source survit ainsi aux attempts
+    //    intermédiaires et chaque retry re-copie le fichier (échecs
+    //    transitoires, ex. Ollama à froid — spec §10). Le retrait n'a lieu
+    //    qu'à l'état terminal ([`retirer_chemin_source`] : done / skipped /
+    //    error après épuisement des retries). Entrée absente = fichier
+    //    jamais écrit (crash entre POST et écriture…) → abandon SANS
+    //    retry : le fichier ne réapparaîtra pas.
     let temp_path = state
         .temp_paths
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(analysis_id);
+        .get(analysis_id)
+        .cloned();
     let Some(temp_path) = temp_path else {
         abandon_job(state, job_id, analysis_id, "fichier_source_introuvable").await;
         return;
@@ -355,6 +362,8 @@ async fn persist_success(
         fail_job(state, job_id, analysis_id, attempts, &format!("écriture résultat : {err}")).await;
         return;
     }
+    // État terminal atteint (done) : retrait de l'entrée temp_paths (D-③).
+    retirer_chemin_source(state, analysis_id);
     let _ = complete_job(state, job_id).await;
     info!(
         "📄 Analyse {analysis_id} : {} catégorie(s), {} champ(s) suggéré(s), {} octets de texte",
@@ -383,14 +392,31 @@ async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str,
     .await
     {
         error!("❌ Analyse {analysis_id} : écriture 'skipped' impossible : {err}");
+    } else {
+        // État terminal atteint (skipped) : retrait de l'entrée (D-③).
+        retirer_chemin_source(state, analysis_id);
     }
     let _ = complete_job(state, job_id).await;
     info!("📄 Analyse {analysis_id} ignorée ({raison}) — état final skipped");
 }
 
-/// Abandon immédiat (fichier source introuvable — ruling D-②) : PAS de
-/// retry (le fichier ne réapparaîtra pas), job `error` + analysis `error`
-/// avec la raison, `finished_at` posé.
+/// Retrait de l'entrée `temp_paths` (ruling D-③) : appelé UNIQUEMENT quand
+/// l'analyse atteint un état terminal (done / skipped / error après
+/// épuisement des retries) — le fichier source ne servira plus. Le claim,
+/// lui, CLONE l'entrée : les attempts intermédiaires la conservent.
+fn retirer_chemin_source(state: &Arc<AppState>, analysis_id: &str) {
+    state
+        .temp_paths
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(analysis_id);
+}
+
+/// Abandon immédiat (fichier source introuvable — ruling D-② conservé) :
+/// PAS de retry (le fichier ne réapparaîtra pas), job `error` + analysis
+/// `error` avec la raison, `finished_at` posé. Ne survient que si l'entrée
+/// est réellement absente au claim (elle n'a jamais été retirée en vol
+/// depuis D-③).
 async fn abandon_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, raison: &str) {
     if let Err(err) =
         sqlx::query("UPDATE jobs SET state='error', updated_at=NOW() WHERE id = $1")
@@ -431,9 +457,10 @@ async fn set_analysis_error(state: &Arc<AppState>, analysis_id: &str, message: &
 
 /// Échec de traitement : `attempts+1` ; en-deçà de [`MAX_ATTEMPTS`] →
 /// re-queue `pending` avec backoff `attempts × 10 s` (`next_attempt_at`),
-/// analysis laissée `running` ; sinon `state='error'` + analysis `error`
-/// (message + `finished_at`). Jamais de panic : DB injoignable loggée, la
-/// boucle continue.
+/// analysis laissée `running`, entrée temp_paths INTACTE (D-③ : le retry
+/// re-copiera la même source) ; sinon `state='error'` + analysis `error`
+/// (message + `finished_at`) + retrait de l'entrée (état terminal). Jamais
+/// de panic : DB injoignable loggée, la boucle continue.
 async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attempts: i32, err: &str) {
     let new_attempts = attempts + 1;
     if new_attempts >= MAX_ATTEMPTS {
@@ -447,6 +474,8 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
             error!("❌ Job {job_id} : écriture état 'error' impossible : {db_err}");
         }
         set_analysis_error(state, analysis_id, err).await;
+        // État terminal atteint (error après épuisement) : retrait (D-③).
+        retirer_chemin_source(state, analysis_id);
         error!(
             "❌ Job {job_id} (analyse {analysis_id}) : échec définitif après \
              {new_attempts} tentatives : {err}"

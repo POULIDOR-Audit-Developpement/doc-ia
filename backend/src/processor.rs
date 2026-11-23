@@ -6,9 +6,12 @@
 //!
 //! 1. copie du fichier source dans un [`tempfile::TempDir`] DÉDIÉ (purgé
 //!    automatiquement, y compris en erreur — le fichier source n'est JAMAIS
-//!    persisté, spec §6.2 étape 5) ; l'original est consommé dès la copie
-//!    réussie : l'entrée `temp_paths` a été retirée au claim par le worker,
-//!    personne d'autre ne nettoierait ce fichier ;
+//!    persisté par le processeur, spec §6.2 étape 5) ; l'original n'est
+//!    PAS supprimé ici (ruling D-③ du fix round 1 : la source SURVIT aux
+//!    attempts intermédiaires — chaque retry re-copie le même fichier ;
+//!    le retrait de l'entrée `temp_paths` à l'état terminal est le fait du
+//!    worker, la purge du fichier lui-même relève du cycle de vie de la
+//!    route POST Task 8) ;
 //! 2. détection du mime PAR MAGIC BYTES (aucune extension cliente de
 //!    confiance — le fichier est un upload) puis
 //!    [`crate::extraction::run_extraction`] ; `Skipped` remonte tel quel
@@ -57,7 +60,7 @@ impl TextV1 {
 impl Processor for TextV1 {
     async fn process(
         &self,
-        analysis_id: &str,
+        _analysis_id: &str,
         profile: &Profile,
         temp_path: &Path,
     ) -> Result<ProcessorOutput, ProcessorError> {
@@ -72,11 +75,8 @@ impl Processor for TextV1 {
             .map_err(|err| {
                 ProcessorError::Other(format!("copie du fichier source impossible : {err}"))
             })?;
-        // L'original est consommé dès la copie réussie (best-effort : une
-        // purge ratée est loggable mais ne doit pas faire échouer l'analyse).
-        if let Err(err) = tokio::fs::remove_file(temp_path).await {
-            tracing::warn!("⚠️ Analyse {analysis_id} : purge du fichier source impossible : {err}");
-        }
+        // Ruling D-③ : l'original n'est PAS touché — la source survit aux
+        // attempts intermédiaires (le retry re-copiera le même fichier).
 
         // 2. Mime par magic bytes (upload sans extension de confiance) puis
         //    extraction ; Skipped remonte tel quel (état final normal).

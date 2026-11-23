@@ -5,15 +5,17 @@
 //! complet sur wiremock + fixtures Task 4 :
 //!
 //! - PDF natif + stub LLM → `Ok` avec classification (et le fichier source
-//!   est purgé : consommé dès la copie dans le TempDir du processeur) ;
+//!   SURVIT : le processeur travaille sur copie, ruling D-③ du fix
+//!   round 1 — le retry re-copiera le même fichier) ;
 //! - docx (bytes ZIP) → `Err(Skipped("format_non_supporte"))` (détection
 //!   mime par magic bytes, pas d'extension cliente de confiance) ;
 //! - `tiny.pdf` (5 chars, sous `DOCIA_MIN_TEXT_CHARS`) → `Ok` warnings
 //!   `["texte_insuffisant"]` et AUCUN appel au stub (compteur wiremock = 0) ;
 //! - garde de lisibilité générale prouvée SANS OCR (texte riche + seuil
 //!   élevé) : tourne sur tout hôte, poppler seul suffit ;
-//! - stub offline → `Err(Other)` et le fichier source n'existe plus après
-//!   l'appel (purge y compris en erreur).
+//! - stub offline → `Err(Other)` et le fichier source SURVIT à l'erreur
+//!   (aucun retrait du source par le processeur — c'est le worker qui
+//!   retire l'entrée `temp_paths` à l'état terminal, D-③).
 
 mod common;
 
@@ -129,8 +131,8 @@ async fn pdf_natif_et_stub_llm_produisent_une_classification() {
         received_count(&serveur, "POST", "/api/chat").await >= 1,
         "le LLM a été consulté"
     );
-    // Le fichier source est purgé (consommé dès la copie dans le TempDir).
-    assert!(!source.exists(), "fichier source purgé après traitement");
+    // Ruling D-③ : le processeur travaille sur copie — la source SURVIT.
+    assert!(source.exists(), "fichier source intact après traitement");
 }
 
 #[tokio::test]
@@ -209,11 +211,10 @@ async fn garde_lisibilite_prouvee_sans_ocr() {
         0,
         "AUCUN appel LLM sous le seuil de lisibilité"
     );
-    assert!(!source.exists(), "fichier source purgé même en garde");
 }
 
 #[tokio::test]
-async fn stub_offline_erreur_other_et_purge_source() {
+async fn stub_offline_erreur_other_source_survit() {
     // Serveur ARRÊTÉ : uri capturée puis serveur droppé → connexion
     // refusée déterministe (aucun port réel à deviner).
     let uri = {
@@ -231,7 +232,9 @@ async fn stub_offline_erreur_other_et_purge_source() {
         matches!(err, ProcessorError::Other(_)),
         "erreur réseau → Other (retryable), obtenu : {err:?}"
     );
-    // Le TempDir du processeur est purgé MÊME EN ERREUR : le chemin source
-    // capturé n'existe plus après l'appel (source consommée + copie droppée).
-    assert!(!source.exists(), "fichier source purgé après l'appel en erreur");
+    // Ruling D-③ : la source SURVIT à l'erreur (retryable) — aucun retrait
+    // par le processeur ; le retry re-copiera le même fichier. La purge de
+    // la copie interne est garantie par le Drop du TempDir (scope de la
+    // fonction, y compris sur ce chemin Err).
+    assert!(source.exists(), "fichier source survit à l'appel en erreur");
 }
