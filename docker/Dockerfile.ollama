@@ -1,0 +1,51 @@
+# Doc IA — image Ollama « baked offline » (pattern ia-admin/Dockerfile.ollama)
+# Le GGUF LFM2.5-1.2B-Thinking Q4_K_M (LiquidAI, HuggingFace) est TÉLÉCHARGÉ
+# AU BUILD, son sha256 est vérifié puis il est importé dans les couches de
+# l'image via `ollama create`. Au BOOT : `ollama serve` seul — AUCUN
+# téléchargement, AUCUN `ollama pull` (cf. docker/ollama-entrypoint.sh).
+# Build : docker compose build ollama
+#        (DOCIA_MODEL_URL / DOCIA_MODEL_SHA256 : .env via compose, défauts ici)
+
+FROM ollama/ollama:latest
+
+# URL + empreinte sha256 du GGUF (surchargeables via build args compose/.env).
+# Empreinte vérifiée sur le fichier HF (arbre LiquidAI/LFM2.5-1.2B-Thinking-GGUF,
+# 730 899 072 octets) ET recalculée localement après téléchargement.
+ARG DOCIA_MODEL_URL=https://huggingface.co/LiquidAI/LFM2.5-1.2B-Thinking-GGUF/resolve/main/LFM2.5-1.2B-Thinking-Q4_K_M.gguf
+ARG DOCIA_MODEL_SHA256=4a1e1824f71091f368137b6966094461019f6af3a5aadd96033bee59fc9eaeea
+
+# Nom logique du modèle servi (l'API doc-ia l'appelle via DOCIA_MODEL).
+ENV DOCIA_MODEL_NAME=docia-llm
+
+# GGUF conservé dans l'image (/models) : le volume nommé /root/.ollama est
+# pré-rempli depuis l'image au premier montage, et l'entrypoint peut
+# recréer le modèle HORS LIGNE si le volume préexiste et est vide.
+# curl absent de la base ollama/ollama → installé ici pour le BUILD seul
+# (téléchargement du GGUF), listes apt purgées ensuite.
+RUN set -eux \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /models \
+    && curl -fL --retry 3 -o /models/LFM2.5-1.2B-Thinking-Q4_K_M.gguf "${DOCIA_MODEL_URL}" \
+    && echo "${DOCIA_MODEL_SHA256}  /models/LFM2.5-1.2B-Thinking-Q4_K_M.gguf" | sha256sum -c -
+
+COPY docker/Modelfile /models/Modelfile
+
+# Import dans les couches de l'image : serveur ollama éphémère le temps du
+# `ollama create` (opération 100 % locale), vérification, puis arrêt.
+RUN set -eux; \
+    ollama serve & \
+    serve_pid=$!; \
+    i=0; until ollama list >/dev/null 2>&1; do \
+        i=$((i+1)); [ "$i" -gt 60 ] && { echo "ollama serve injoignable au build" >&2; exit 1; }; \
+        sleep 1; \
+    done; \
+    ollama create docia-llm -f /models/Modelfile \
+    && ollama list | grep -q docia-llm; \
+    kill "$serve_pid"; wait "$serve_pid" || true
+
+COPY docker/ollama-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]

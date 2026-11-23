@@ -94,6 +94,10 @@ services:
       - SSL_DIR=/app/ssl
       # Métier doc-ia — lu au boot via hub_client.config (Config extra).
       - ITEMS_MAX_NAME_LENGTH=${ITEMS_MAX_NAME_LENGTH:-120}
+      # LLM doc-ia — service ollama interne (réseau compose, AUCUN port
+      # publié) ; modèle baked dans l'image ollama (docia-llm).
+      - DOCIA_OLLAMA_URL=http://ollama:11434
+      - DOCIA_MODEL=${DOCIA_MODEL:-docia-llm}
     volumes:
       - uploads_data:/app/uploads
       # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
@@ -103,6 +107,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      # Simple ordre de démarrage : l'API doit booter même si ollama tarde
+      # (le worker marquera les analyses en erreur, jamais de crash).
+      ollama:
+        condition: service_started
     networks:
       - app-network
     # Permet de résoudre host.docker.internal vers l'IP de l'hôte
@@ -124,6 +132,50 @@ services:
       timeout: 10s
       retries: 3
     # === Durcissement (audit sécurité #21) — binaire non-root, port 8000 ===
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # === LLM (Ollama baked offline — cf. docker/Dockerfile.ollama) ===
+  # Le GGUF LFM2.5-1.2B-Thinking Q4_K_M est téléchargé + importé AU BUILD ;
+  # au boot, `ollama serve` seul : aucun téléchargement, aucun pull.
+  # JAMAIS publié hors du réseau compose (spec §4.1) — l'API seule y parle.
+  ollama:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ollama
+      args:
+        - DOCIA_MODEL_URL=${DOCIA_MODEL_URL:-https://huggingface.co/LiquidAI/LFM2.5-1.2B-Thinking-GGUF/resolve/main/LFM2.5-1.2B-Thinking-Q4_K_M.gguf}
+        - DOCIA_MODEL_SHA256=${DOCIA_MODEL_SHA256:-4a1e1824f71091f368137b6966094461019f6af3a5aadd96033bee59fc9eaeea}
+    container_name: ${APP_SLUG:-doc-ia}-ollama
+    restart: unless-stopped
+    networks:
+      - app-network
+    volumes:
+      # Pré-rempli depuis l'image au premier montage (modèle baked) —
+      # les blobs persistent ensuite dans le volume nommé.
+      - ollama_models:/root/.ollama
+    environment:
+      # Écoute réseau interne seule ; aucun mapping de ports.
+      - OLLAMA_HOST=0.0.0.0
+    healthcheck:
+      test: ["CMD-SHELL", "ollama ls | grep -q docia-llm"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    deploy:
+      resources:
+        limits:
+          # 6g : LFM2.5-1.2B Q4_K_M sur CPU (v0.1 sans GPU ; overlay
+          # docker-compose.gpu.yml en v1.1).
+          memory: 6g
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -200,6 +252,9 @@ volumes:
     name: ${APP_SLUG:-doc-ia}-postgres-data
   uploads_data:
     name: ${APP_SLUG:-doc-ia}-uploads-data
+  # Blobs ollama (modèle docia-llm baked, pré-rempli depuis l'image).
+  ollama_models:
+    name: ${APP_SLUG:-doc-ia}-ollama-models
 
 # === RÉSEAUX ===
 networks:
