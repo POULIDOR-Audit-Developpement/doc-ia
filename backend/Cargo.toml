@@ -19,6 +19,9 @@ tracing = "0.1"
 num_cpus = "1"
 # id VARCHAR(36) uuid4 (miroir str(uuid.uuid4()) du template).
 uuid = { version = "1", features = ["v4"] }
+# Lecture .env des extras DOCIA_* (Config::from_env — même pattern que la
+# config socle hub-client, déjà dépendante de dotenvy).
+dotenvy = "0.15"
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
