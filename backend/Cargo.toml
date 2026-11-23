@@ -41,6 +41,13 @@ tempfile = "3"
 # alignées sur hub-client (reqwest rustls, pas de native-tls) ; gzip et
 # multipart inutiles pour /api/chat.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Worker (worker.rs, Task 6) : `catch_unwind` sur les futures (isolation
+# panic par tick, pattern ged-am worker.rs) + trait Processor
+# dyn-compatible pour `Arc<dyn Processor>` (#[async_trait], même pattern
+# que les traits M2M/outbox du socle hub-client). Les deux crates sont
+# déjà dans Cargo.lock (déps transitives socle) — passage en direct.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
 
 [dev-dependencies]
 # Harness des tests d'intégration — PORTÉ de ged-am (référence du parc,

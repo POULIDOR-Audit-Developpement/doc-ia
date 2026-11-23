@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Worker doc-ia (Task 6, plan 2026-11-23-doc-ia-v0.1) — file d'analyses
+//! en PostgreSQL, entièrement en fond (miroir `worker.rs` ged-am,
+//! référence du parc) :
+//!
+//! 1. boot : jobs `running` orphelins d'un crash → `pending`
+//!    ([`reset_orphans`]) puis PREMIER passage du sweep rétention —
+//!    stateless, rejoué toutes les 24 h ;
+//! 2. claim d'UN job ([`claim_job`] : `FOR UPDATE SKIP LOCKED` — deux
+//!    workers concurrents ne prennent JAMAIS le même job) : `state=
+//!    'pending' AND next_attempt_at <= now()`, l'analyse passe `running`
+//!    et l'entrée [`AppState::temp_paths`] est consommée (le chemin du
+//!    fichier source n'existe plus qu'en un exemplaire) ;
+//! 3. traitement ([`run_once`]) : le [`Processor`] reçoit le chemin,
+//!    retourne texte + propositions ([`ProcessorOutput`]) persistés
+//!    TOUS LES DEUX dans le JSONB `analyses.result` (ruling 5), ou
+//!    [`ProcessorError::Skipped`] (format non analysable → status
+//!    `skipped`, état final normal) ; `Other`/panic → retry 3 tentatives
+//!    backoff `attempts × 10 s` puis `error` définitif ;
+//! 4. sleep 2 s, sweep rétention quotidien (analyses `done/error/skipped`
+//!    au-delà de `DOCIA_RESULT_RETENTION_DAYS` → DELETE, jobs liés d'abord).
+//!
+//! La boucle est panic-free par construction : chaque tick est isolé par
+//! [`isolated`] (`catch_unwind`, pattern ged-am) ET la panic du processeur
+//! est convertie en [`ProcessorError::Other`] — aucune panic ne traverse,
+//! le worker ne crash jamais.
+
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use tracing::{debug, error, info, warn};
+
+use crate::extraction::truncate_text;
+use crate::state::AppState;
+use crate::types::{AnalysisResult, Profile};
+
+/// Tentatives maximum d'un job avant `state='error'` (spec §6.1 : retries).
+const MAX_ATTEMPTS: i32 = 3;
+/// Intervalle de poll de la file (plan Task 6 : 2 s).
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Intervalle du sweep rétention (purge quotidienne — boot puis 24 h).
+const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// Secondes de backoff par tentative (`attempts × 10 s`, plan Task 6).
+const BACKOFF_SECS_PAR_TENTATIVE: i32 = 10;
+
+// ---------------------------------------------------------------------------
+// Contrat processeur (implémenté par processor.rs Task 7, injecté par Task 8)
+// ---------------------------------------------------------------------------
+
+/// Sortie d'un processeur : propositions structurées ET texte extrait —
+/// le worker les fusionne dans le JSONB `analyses.result`
+/// (`{"text": …, "classification": …, "fields": …, "warnings": […]}`,
+/// simple à relire côté apps appelantes, ruling 5 du dispatch Lot D).
+#[derive(Debug, Clone)]
+pub struct ProcessorOutput {
+    /// Propositions (déjà passées par la garde anti-hallucination côté
+    /// processeur).
+    pub result: AnalysisResult,
+    /// Texte extrait du document (le worker le tronque à
+    /// `DOCIA_TEXT_MAX_BYTES` avant persistance).
+    pub text: String,
+}
+
+/// Échec d'un processeur : `Skipped` = format non analysable (état final
+/// normal `skipped`), `Other` = incident traité comme une erreur retryable.
+#[derive(Debug, Clone)]
+pub enum ProcessorError {
+    /// Raison stable posée en base, ex. `format_non_supporte`.
+    Skipped(String),
+    /// Incident (LLM injoignable, extraction impossible…) → retry puis
+    /// `error`.
+    Other(String),
+}
+
+impl fmt::Display for ProcessorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProcessorError::Skipped(raison) => write!(f, "format non analysable : {raison}"),
+            ProcessorError::Other(raison) => write!(f, "{raison}"),
+        }
+    }
+}
+
+/// Contrat d'un processeur d'analyse (spec §6.1) — le registre est
+/// sélectionné par `DOCIA_PROCESSOR` côté main (Task 8) ; le contrat API
+/// n'en dépend jamais. `#[async_trait]` : le trait reste dyn-compatible
+/// pour `Arc<dyn Processor>` (même pattern que les traits socle M2M/outbox).
+#[async_trait]
+pub trait Processor: Send + Sync {
+    async fn process(
+        &self,
+        analysis_id: &str,
+        profile: &Profile,
+        temp_path: &Path,
+    ) -> Result<ProcessorOutput, ProcessorError>;
+}
+
+// ---------------------------------------------------------------------------
+// Boucle — spawn, isolation panic, reset orphelins, sweep rétention
+// ---------------------------------------------------------------------------
+
+/// Démarre la boucle du worker en tâche de fond — no-op si
+/// `DOCIA_WORKER_ENABLED=0` (main.rs garde la main sur l'activation ;
+/// parité `GED_WORKER_ENABLED` ged-am).
+pub fn spawn(state: Arc<AppState>, processor: Arc<dyn Processor>) {
+    if std::env::var("DOCIA_WORKER_ENABLED").unwrap_or_else(|_| "1".to_string()) == "0" {
+        info!("worker doc-ia désactivé (DOCIA_WORKER_ENABLED=0)");
+        return;
+    }
+    tokio::spawn(async move { worker_loop(state, processor).await });
+}
+
+/// Exécute un future en ISOLANT une éventuelle panic (pattern ged-am) :
+/// log + `None`, jamais de propagation — la boucle et le sweep repartent
+/// au tick suivant.
+async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Option<T> {
+    match future.catch_unwind().await {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let message = panic_message(&payload);
+            error!("💥 Panic isolée dans le worker — boucle poursuivie : {message}");
+            None
+        }
+    }
+}
+
+/// Message d'une panic (payload `&str` | `String` | autre, jamais de panic
+/// en le lisant).
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic sans message".to_string())
+}
+
+/// Boucle infinie du worker : reset orphelins + premier sweep au boot,
+/// puis claim/traitement/sleep, sweep re-déclenché toutes les 24 h.
+async fn worker_loop(state: Arc<AppState>, processor: Arc<dyn Processor>) {
+    info!("worker doc-ia démarré (poll {POLL_INTERVAL:?})");
+
+    // Jobs `running` restés d'un crash précédent → `pending` : un job
+    // interrompu en vol est rejoué au boot (le traitement est idempotent :
+    // le résultat final écrase l'ancien).
+    if let Err(err) = reset_orphans(state.pool()).await {
+        error!("❌ Reset jobs orphelins : {err}");
+    }
+
+    // Premier passage immédiat, puis toutes les 24 h.
+    let mut last_sweep = Instant::now();
+    sweep_run(&state).await;
+
+    loop {
+        let _ = isolated(AssertUnwindSafe(run_once(
+            &state,
+            processor.clone(),
+        )))
+        .await;
+        tokio::time::sleep(POLL_INTERVAL).await;
+        if last_sweep.elapsed() >= SWEEP_INTERVAL {
+            let _ = isolated(AssertUnwindSafe(sweep_run(&state))).await;
+            last_sweep = Instant::now();
+        }
+    }
+}
+
+/// Sweep horodaté « maintenant » (wrapper de boucle ; les tests appellent
+/// [`sweep_retention`] avec la base en config).
+async fn sweep_run(state: &Arc<AppState>) {
+    let purged = sweep_retention(state).await;
+    if purged > 0 {
+        info!("🧹 Sweep rétention : {purged} analyse(s) purgée(s)");
+    }
+}
+
+/// Reset des jobs `running` orphelins d'un crash (→ `pending`, immédiatement
+/// re-claimables). `pub` : appelé au boot ET directement par le harness.
+pub async fn reset_orphans(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
+    sqlx::query("UPDATE jobs SET state='pending', updated_at=NOW() WHERE state='running'")
+        .execute(pool)
+        .await
+        .map(|result| result.rows_affected())
+}
+
+// ---------------------------------------------------------------------------
+// Claim + cycle unitaire
+// ---------------------------------------------------------------------------
+
+/// UN cycle de la boucle : claim d'UN job + traitement complet (succès,
+/// skip, abandon fichier absent, retry ou erreur définitive). Retourne
+/// true si un job a été traité. `pub` : run « manuel de la boucle » des
+/// tests (production : [`spawn`] seul).
+pub async fn run_once(state: &Arc<AppState>, processor: Arc<dyn Processor>) -> bool {
+    let Some((job_id, analysis_id, attempts)) = claim_job(state).await else {
+        return false;
+    };
+    process_job(state, processor, &job_id, &analysis_id, attempts).await;
+    true
+}
+
+/// Claim EXCLUSIF d'UN job claimable — SQL canonique du plan :
+/// `FOR UPDATE SKIP LOCKED` sur `state='pending' AND next_attempt_at <=
+/// now()` (exclusif entre workers concurrents ; un job re-queué n'est pas
+/// re-claimable avant la fin de son backoff). L'analyse liée passe
+/// `running`. Retourne `(job_id, analysis_id, attempts)` — `attempts` est
+/// la valeur AU MOMENT du claim (incrémentée par le traitement des échecs,
+/// pas le claim).
+async fn claim_job(
+    state: &Arc<AppState>,
+) -> Option<(String, String, i32)> {
+    let row = sqlx::query_as::<_, (String, String, i32)>(
+        "UPDATE jobs SET state='running', updated_at=NOW() WHERE id = (\
+             SELECT id FROM jobs \
+             WHERE state='pending' AND next_attempt_at <= NOW() \
+             ORDER BY next_attempt_at, id LIMIT 1 FOR UPDATE SKIP LOCKED\
+         ) RETURNING id, analysis_id, attempts",
+    )
+    .fetch_optional(state.pool())
+    .await;
+    let (job_id, analysis_id, attempts) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return None,
+        Err(err) => {
+            error!("❌ Claim job : {err}");
+            return None;
+        }
+    };
+    debug!("job {job_id} réclamé (analyse {analysis_id}, tentative {})", attempts + 1);
+    if let Err(err) =
+        sqlx::query("UPDATE analyses SET status='running', updated_at=NOW() WHERE id = $1")
+            .bind(&analysis_id)
+            .execute(state.pool())
+            .await
+    {
+        error!("❌ Analyse {analysis_id} : passage 'running' impossible : {err}");
+    }
+    Some((job_id, analysis_id, attempts))
+}
+
+/// Traitement complet d'un job réclamé — la séquence temp_paths → analyse
+/// → permis → processeur → persistance. Aucune panic n'en sort (celle du
+/// processeur est convertie en [`ProcessorError::Other`]).
+async fn process_job(
+    state: &Arc<AppState>,
+    processor: Arc<dyn Processor>,
+    job_id: &str,
+    analysis_id: &str,
+    attempts: i32,
+) {
+    // 1. Consommation du chemin source (ruling D-② : retiré AU CLAIM).
+    //    Entrée absente = fichier déjà parti (crash entre POST et écriture,
+    //    purge) → abandon SANS retry : le fichier ne réapparaîtra pas.
+    let temp_path = state
+        .temp_paths
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(analysis_id);
+    let Some(temp_path) = temp_path else {
+        abandon_job(state, job_id, analysis_id, "fichier_source_introuvable").await;
+        return;
+    };
+
+    // 2. Profil de l'analyse (validé côté API à l'INSERT, Task 8). Analyse
+    //    disparue (purge concurrente) → job terminé sans rien toucher.
+    let row = sqlx::query_as::<_, (Value,)>(
+        "SELECT profile FROM analyses WHERE id = $1",
+    )
+    .bind(analysis_id)
+    .fetch_optional(state.pool())
+    .await;
+    let profile = match row {
+        Ok(Some((valeur,))) => valeur,
+        Ok(None) => {
+            warn!("⚠️ Job {job_id} : analyse {analysis_id} introuvable — job terminé");
+            let _ = complete_job(state, job_id).await;
+            return;
+        }
+        Err(err) => {
+            fail_job(state, job_id, analysis_id, attempts, &format!("lecture analyse : {err}"))
+                .await;
+            return;
+        }
+    };
+    let profile: Profile = match serde_json::from_value(profile) {
+        Ok(profile) => profile,
+        Err(err) => {
+            fail_job(state, job_id, analysis_id, attempts, &format!("profil illisible : {err}"))
+                .await;
+            return;
+        }
+    };
+
+    // 3. Permis de concurrence (`DOCIA_MAX_CONCURRENT_ANALYSES`, ruling 3).
+    let _permit = match state.semaphore.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(err) => {
+            fail_job(state, job_id, analysis_id, attempts, &format!("permis de concurrence : {err}"))
+                .await;
+            return;
+        }
+    };
+
+    // 4. Processeur — panic convertie en Other (jamais de traversée).
+    let outcome = AssertUnwindSafe(processor.process(analysis_id, &profile, &temp_path))
+        .catch_unwind()
+        .await;
+    let resultat = match outcome {
+        Ok(resultat) => resultat,
+        Err(payload) => Err(ProcessorError::Other(format!(
+            "panic du processeur : {}",
+            panic_message(&payload)
+        ))),
+    };
+
+    // 5. Persistance selon l'issue du processeur (ruling 5).
+    match resultat {
+        Ok(output) => persist_success(state, job_id, analysis_id, attempts, &output).await,
+        Err(ProcessorError::Skipped(raison)) => {
+            persist_skipped(state, job_id, analysis_id, &raison).await;
+        }
+        Err(ProcessorError::Other(err)) => fail_job(state, job_id, analysis_id, attempts, &err).await,
+    }
+}
+
+/// Succès : `result` JSONB = texte tronqué + propositions fusionnées
+/// (ruling 5), status `done`, `finished_at` posé, job `done`. Échec
+/// d'écriture → retry standard (le traitement est rejouable : idempotent).
+async fn persist_success(
+    state: &Arc<AppState>,
+    job_id: &str,
+    analysis_id: &str,
+    attempts: i32,
+    output: &ProcessorOutput,
+) {
+    let mut result = serde_json::to_value(&output.result).unwrap_or_default();
+    result["text"] = json!(truncate_text(&output.text, state.cfg.docia_text_max_bytes));
+    let ecrit = sqlx::query(
+        "UPDATE analyses SET status='done', result=$2, finished_at=NOW(), updated_at=NOW() \
+         WHERE id = $1",
+    )
+    .bind(analysis_id)
+    .bind(&result)
+    .execute(state.pool())
+    .await;
+    if let Err(err) = ecrit {
+        fail_job(state, job_id, analysis_id, attempts, &format!("écriture résultat : {err}")).await;
+        return;
+    }
+    let _ = complete_job(state, job_id).await;
+    info!(
+        "📄 Analyse {analysis_id} : {} catégorie(s), {} champ(s) suggéré(s), {} octets de texte",
+        output.result.classification.len(),
+        output.result.fields.len(),
+        output.text.len()
+    );
+}
+
+/// Format non analysable : `skipped` est un état FINAL normal (jamais un
+/// retry) — warning de la raison posé dans `result` JSONB, `finished_at`
+/// posé, job `done`.
+async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str, raison: &str) {
+    let result: AnalysisResult = AnalysisResult {
+        warnings: vec![raison.to_string()],
+        ..AnalysisResult::default()
+    };
+    let result = serde_json::to_value(&result).unwrap_or_default();
+    if let Err(err) = sqlx::query(
+        "UPDATE analyses SET status='skipped', result=$2, finished_at=NOW(), updated_at=NOW() \
+         WHERE id = $1",
+    )
+    .bind(analysis_id)
+    .bind(&result)
+    .execute(state.pool())
+    .await
+    {
+        error!("❌ Analyse {analysis_id} : écriture 'skipped' impossible : {err}");
+    }
+    let _ = complete_job(state, job_id).await;
+    info!("📄 Analyse {analysis_id} ignorée ({raison}) — état final skipped");
+}
+
+/// Abandon immédiat (fichier source introuvable — ruling D-②) : PAS de
+/// retry (le fichier ne réapparaîtra pas), job `error` + analysis `error`
+/// avec la raison, `finished_at` posé.
+async fn abandon_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, raison: &str) {
+    if let Err(err) =
+        sqlx::query("UPDATE jobs SET state='error', updated_at=NOW() WHERE id = $1")
+            .bind(job_id)
+            .execute(state.pool())
+            .await
+    {
+        error!("❌ Job {job_id} : écriture état 'error' impossible : {err}");
+    }
+    set_analysis_error(state, analysis_id, raison).await;
+    error!("❌ Job {job_id} (analyse {analysis_id}) : abandon définitif — {raison}");
+}
+
+/// Job terminé avec succès (`state='done'`).
+async fn complete_job(state: &Arc<AppState>, job_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE jobs SET state='done', updated_at=NOW() WHERE id = $1")
+        .bind(job_id)
+        .execute(state.pool())
+        .await
+        .map(|_| ())
+}
+
+/// Analyse en `error` définitif : message + `finished_at` (jamais de panic :
+/// DB injoignable loggée).
+async fn set_analysis_error(state: &Arc<AppState>, analysis_id: &str, message: &str) {
+    if let Err(err) = sqlx::query(
+        "UPDATE analyses SET status='error', error=$2, finished_at=NOW(), updated_at=NOW() \
+         WHERE id = $1",
+    )
+    .bind(analysis_id)
+    .bind(message)
+    .execute(state.pool())
+    .await
+    {
+        error!("❌ Analyse {analysis_id} : écriture état 'error' impossible : {err}");
+    }
+}
+
+/// Échec de traitement : `attempts+1` ; en-deçà de [`MAX_ATTEMPTS`] →
+/// re-queue `pending` avec backoff `attempts × 10 s` (`next_attempt_at`),
+/// analysis laissée `running` ; sinon `state='error'` + analysis `error`
+/// (message + `finished_at`). Jamais de panic : DB injoignable loggée, la
+/// boucle continue.
+async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attempts: i32, err: &str) {
+    let new_attempts = attempts + 1;
+    if new_attempts >= MAX_ATTEMPTS {
+        if let Err(db_err) =
+            sqlx::query("UPDATE jobs SET state='error', attempts=$2, updated_at=NOW() WHERE id = $1")
+                .bind(job_id)
+                .bind(new_attempts)
+                .execute(state.pool())
+                .await
+        {
+            error!("❌ Job {job_id} : écriture état 'error' impossible : {db_err}");
+        }
+        set_analysis_error(state, analysis_id, err).await;
+        error!(
+            "❌ Job {job_id} (analyse {analysis_id}) : échec définitif après \
+             {new_attempts} tentatives : {err}"
+        );
+    } else {
+        if let Err(db_err) = sqlx::query(
+            "UPDATE jobs SET state='pending', attempts=$2, \
+             next_attempt_at = NOW() + make_interval(secs => ($2::int * \
+              $3::int)::double precision), updated_at=NOW() WHERE id = $1",
+        )
+        .bind(job_id)
+        .bind(new_attempts)
+        .bind(BACKOFF_SECS_PAR_TENTATIVE)
+        .execute(state.pool())
+        .await
+        {
+            error!("❌ Job {job_id} : re-queue impossible : {db_err}");
+        }
+        warn!(
+            "⚠️ Job {job_id} : tentative {new_attempts}/{MAX_ATTEMPTS} échouée, \
+             re-queue (backoff {}×{BACKOFF_SECS_PAR_TENTATIVE} s) : {err}",
+            new_attempts
+        );
+    }
+}
+
+/// Purge rétention (plan Task 6) : analyses `done/error/skipped` terminées
+/// depuis plus de `DOCIA_RESULT_RETENTION_DAYS` → DELETE. Les jobs liés
+/// sont supprimés DANS LA MÊME TRANSACTION, avant les analyses (FK sans
+/// CASCADE, migration 001). Stateless — boot puis toutes les 24 h.
+/// `finished_at IS NOT NULL` : une analyse finale jamais horodatée n'est
+/// JAMAIS purgée (conservatrice). Retourne le nombre d'analyses purgées.
+pub async fn sweep_retention(state: &Arc<AppState>) -> usize {
+    let retention_days = state
+        .cfg
+        .docia_result_retention_days
+        .min(i32::MAX as u64) as i32;
+    let critere =
+        "status IN ('done','error','skipped') AND finished_at IS NOT NULL \
+         AND finished_at < NOW() - make_interval(days => $1)";
+    let mut tx = match state.pool().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!("❌ Sweep rétention : transaction impossible : {err}");
+            return 0;
+        }
+    };
+    let jobs = sqlx::query(&format!(
+        "DELETE FROM jobs WHERE analysis_id IN (SELECT id FROM analyses WHERE {critere})"
+    ))
+    .bind(retention_days)
+    .execute(&mut *tx)
+    .await;
+    let analyses = sqlx::query(&format!("DELETE FROM analyses WHERE {critere}"))
+        .bind(retention_days)
+        .execute(&mut *tx)
+        .await;
+    match (jobs, analyses) {
+        (Ok(_), Ok(result)) => {
+            if let Err(err) = tx.commit().await {
+                error!("❌ Sweep rétention : commit impossible : {err}");
+                return 0;
+            }
+            result.rows_affected() as usize
+        }
+        (jobs_err, analyses_err) => {
+            // Drop du tx = rollback : aucune purge partielle.
+            error!(
+                "❌ Sweep rétention : suppression impossible (jobs : {:?}, analyses : {:?})",
+                jobs_err.map(|_| ()).err(),
+                analyses_err.map(|_| ()).err()
+            );
+            0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests unitaires internes — isolation panic (miroir worker.rs ged-am)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une panic dans un tick est ABSORBÉE (pas propagée à la boucle) et
+    /// loggée ; un tick sain passe tel quel. Pin structurel de l'isolation
+    /// « par tick » exigée par le plan (miroir ged-am).
+    #[tokio::test]
+    async fn isolated_absorbe_les_panics_et_transmet_les_valeurs() {
+        // Silence du hook de panic pour un output de test propre (la panic
+        // EST attendue et capturée par catch_unwind).
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+
+        let panicked = isolated(AssertUnwindSafe(async { panic!("boom tick"); })).await;
+        let healthy = isolated(AssertUnwindSafe(async { 42u8 })).await;
+
+        // Restaure le hook AVANT tout assert (les asserts peuvent paniquer).
+        std::panic::set_hook(default_hook);
+
+        assert!(panicked.is_none(), "panic absorbée : None, jamais propagée");
+        assert_eq!(healthy, Some(42), "tick sain transmis intact");
+    }
+}
