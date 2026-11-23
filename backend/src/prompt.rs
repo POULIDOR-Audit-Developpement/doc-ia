@@ -54,15 +54,22 @@ pub fn build_prompt(profile: &Profile, text: &str) -> (String, String) {
     }
     systeme.push_str(
         "\nConsignes :\n\
-         - Réponds UNIQUEMENT en JSON valide, avec exactement ce schéma : \
+         - Réponds UNIQUEMENT en JSON valide : UN SEUL objet racine avec DEUX clés \
+         \"classification\" et \"fields\", exactement ce schéma : \
          {\"classification\":[{\"code\":\"<code>\"|null,\"confidence\":<0.0-1.0>,\
-         \"alternates\":[{\"code\":\"<code>\",\"confidence\":<0.0-1.0>}]},\
+         \"alternates\":[{\"code\":\"<code>\",\"confidence\":<0.0-1.0>}]}],\
          \"fields\":{\"<nom>\":{\"value\":\"<valeur>\"|null,\"confidence\":<0.0-1.0>}}} ;\n\
          - les codes (principal, alternates) viennent EXCLUSIVEMENT de la liste fermée ci-dessus ;\n\
          - si tu n'es pas certain d'une catégorie, réponds \"code\": null avec confidence ≤ 0.3 ;\n\
          - si un champ est introuvable dans le texte, réponds \"value\": null ;\n\
          - les champs de type Date sont au format YYYY-MM-DD (sinon null) ;\n\
-         - n'invente jamais de contenu absent du document.\n",
+         - n'invente jamais de contenu absent du document.\n\
+         \n\
+         Exemple de réponse attendue (FORMAT SEUL — ne recopie JAMAIS les \
+         valeurs de l'exemple, uniquement la structure) :\n\
+         {\"classification\":[{\"code\":\"contrat\",\"confidence\":0.9,\
+         \"alternates\":[{\"code\":\"contrat\",\"confidence\":0.5}]}],\
+         \"fields\":{\"titre\":{\"value\":\"Contrat de travail\",\"confidence\":0.8}}}\n",
     );
 
     // ── Utilisateur : le texte, JSON-échappé, entre balises ──

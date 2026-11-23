@@ -248,3 +248,45 @@ fn prompt_utilisateur_encadre_le_texte_en_json() {
         serde_json::from_str(corps).expect("corps <document> : JSON valide");
     assert_eq!(objet["texte"], texte);
 }
+
+#[test]
+fn prompt_exemple_few_shot_est_un_json_conforme_au_schema() {
+    // Ruling F-③ (Lot F2) : le schéma donné au modèle comportait un `]`
+    // manquant (tableau `classification` jamais fermé avant `,"fields"`)
+    // — les deux modèles testés (LFM2.5, puis Qwen3) recopiaient cette
+    // structure cassée et la garde rejetait tout. L'exemple few-shot DOIT
+    // être un JSON VALIDE, conforme au schéma attendu par `parse_llm_json`.
+    let (systeme, _) = build_prompt(&profil(), TEXTE);
+    const MARQUEUR: &str = "Exemple de réponse attendue";
+    let exemple = systeme
+        .split(MARQUEUR)
+        .nth(1)
+        .expect("exemple few-shot présent dans le prompt système");
+    let debut = exemple.find('{').expect("objet JSON dans l'exemple");
+    let fin = exemple.rfind('}').expect("fin de l'objet JSON");
+    let exemple_json: serde_json::Value = serde_json::from_str(exemple[debut..=fin].trim())
+        .expect("l'exemple few-shot doit être un JSON VALIDE");
+    // Conforme au schéma : objet racine à 2 clés, items classification
+    // objets {code, confidence, alternates}, champs objets {value, confidence}.
+    assert_eq!(
+        exemple_json["classification"][0]["code"], "contrat",
+        "code du profil dans l'exemple"
+    );
+    assert!(
+        exemple_json["classification"][0]["confidence"].is_number(),
+        "confidence numérique attendue"
+    );
+    assert!(
+        exemple_json["classification"][0]["alternates"].is_array(),
+        "alternates tableau attendu"
+    );
+    assert!(
+        exemple_json["fields"]["titre"]["value"].is_string(),
+        "fields en objet (PAS dans le tableau classification) attendu"
+    );
+    // La structure schéma (placeholders) ferme bien le tableau avant fields.
+    assert!(
+        systeme.contains("}]}],\"fields\""),
+        "schéma : tableau classification fermé (]) avant la clé fields : {systeme}"
+    );
+}
