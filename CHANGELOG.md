@@ -9,16 +9,17 @@ et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
 ## [0.1.0] - 23 novembre 2026
 
-### ⚡ Création
+### 📣 Pour les utilisateurs
+- **Ajouté** : service d'analyse documentaire **100 % local** — un PDF ou une image entre, le contenu est reconnu et l'app propose le type du document et son rangement (titre, dates) ; rien ne quitte votre infrastructure.
+- **Ajouté** : console d'administration — liste des analyses, santé du modèle, ré-analyse à la demande.
+- **Sécurisé** : aucune proposition n'est appliquée automatiquement (validation humaine requise côté app consommatrice) ; les catégories inventées par le modèle sont rejetées par une garde dédiée.
 
-- App fine générée par INITIALISE v2 — backend Rust (hub-client embarqué,
-  parité socle 2.39.0, cf. HUBsocle/docs/REFERENCE-APP-FINE.md).
-- CRUD `/api/items` sur table `app_items` (id uuid4, `name`, owner,
-  created_at) : 4 endpoints owner-cloisonnés (POST / GET liste / GET {id} /
-  DELETE), `require_role("user")` partout, sans PUT ; liste = tableau nu
-  ordonné created_at DESC.
-- Garde métier `ITEMS_MAX_NAME_LENGTH` via Config (-> 422 « Nom trop
-  long : n caractères (maximum m) »).
-- Tests backend : miroir canari dans HUBsocle/rust/app-skeleton + suite
-  de contrat backend-agnostique (HUBsocle/tests/contract) — non embarqués
-  dans l'app générée.
+### ⚡ Service d'intelligence documentaire v0.1
+- App fine Rust générée par INITIALISE v2 (socle 2.39.0) ; CRUD démo items retiré (remplacé par le service).
+- **API M2M partagée** (`IS_SHARED`, m2m_share.yaml) : `POST /api/v1/analyses` (multipart `file` + profil piloté par l'app appelante : catégories + champs) → 202 async ; `GET /api/v1/analyses/{id}` (classification avec confiance + alternates, champs suggérés, warnings) ; `GET /api/v1/models`, `POST /api/v1/analyses/{id}/reprocess`, `GET /api/v1/admin/analyses` (console, gate composite SA ou rôle admin).
+- **Pipeline `text-v1` pluggable** : PDF natif (`pdftotext`) / PDF scanné (`pdftoppm` + tesseract `fra`) / images → structuration LLM local en JSON forcé ; garde anti-hallucination (codes hors liste rejetés, classification **et** alternates ; dates ISO validées au calendrier) ; garde de lisibilité (texte insuffisant → propositions vides, jamais d'invention) ; formats non supportés → `skipped`.
+- **Worker interne** (PostgreSQL, `SKIP LOCKED`) : retries 3× backoff convergents (le fichier source survit aux attempts), reset des orphelins au boot, purge rétention 90 j, concurrence bornée (semaphore, défaut 1) ; fichier source streamé par chunks (jamais complet en RAM), supprimé à l'état terminal.
+- **Inférence 100 % locale** : Ollama 0.40.17 épinglé, GGUF **Qwen3-1.7B Q4_K_M** (unsloth, Apache-2.0, licence vérifiée) baked au build avec sha256 vérifié — zéro pull au boot ; aucun port publié, `cap_drop: ALL`, `no-new-privileges`, mem 6g ; overlay GPU prêt pour v1.1.
+- **Sécurité** : auth socle sur toutes les routes (401/403 contract-testés byte-exact), compose durci (pass-through `DOCIA_*` complet), aucun secret ni URL externe au runtime.
+- **Docs** : `docs/API.md` (contrat complet, deux familles d'erreurs, limitations v0.1 assumées : reprocess après purge → re-POST, volatilité `temp_paths` au restart) ; spec design embarquée (`docs/superpowers/specs/`).
+- **Qualité** : 60 tests cargo (PostgreSQL jetable réel + wiremock JWKS, TDD RED→GREEN traçé par lot), `lint-classes` front intégré.
