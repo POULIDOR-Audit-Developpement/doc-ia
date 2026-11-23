@@ -12,7 +12,10 @@
 //!
 //! Tests unitaires purs : ni DB ni harness (parité test_config ged-am).
 
-use doc_ia::types::{AnalysisResult, CategorySpec, FieldSuggestion, FieldType, FieldSpec, Profile, Suggestion};
+use doc_ia::types::{
+    AnalysisResult, Alternate, CategorySpec, FieldSuggestion, FieldType, FieldSpec, Profile,
+    Suggestion,
+};
 use doc_ia::validation::{sanitize_result, validate_profile};
 
 /// Profil de référence : 2 catégories + champs titre (text) / date_debut
@@ -133,6 +136,89 @@ fn categorie_hors_liste_rejetee_avec_warning() {
         nettoye.warnings,
         vec!["categorie_hors_liste_rejetee: facture".to_string()],
         "1 warning par code rejeté, wording exact du ruling"
+    );
+}
+
+#[test]
+fn alternates_mixtes_filtrees_avec_warning() {
+    // Fix review Important 1 : un code halluciné logé dans `alternates`
+    // d'une suggestion CONSERVÉE traverse la garde intact — la sémantique
+    // impose « retire TOUTE catégorie hors de la liste du profil ». Ici
+    // `contrat` est gardée mais son alternate `facture` (hors liste) doit
+    // partir + warning ; l'alternate `avenant` (dans la liste) reste,
+    // ordre préservé.
+    let resultat = AnalysisResult {
+        classification: vec![Suggestion {
+            code: "contrat".into(),
+            confidence: 0.87,
+            alternates: vec![
+                Alternate {
+                    code: "avenant".into(),
+                    confidence: 0.09,
+                },
+                Alternate {
+                    code: "facture".into(),
+                    confidence: 0.05,
+                },
+            ],
+        }],
+        fields: Default::default(),
+        warnings: vec![],
+    };
+    let nettoye = sanitize_result(resultat, &profil_ref());
+    assert_eq!(
+        nettoye.classification[0].alternates,
+        vec![Alternate {
+            code: "avenant".into(),
+            confidence: 0.09,
+        }],
+        "alternate dans la liste conservée, hors liste retirée : {:?}",
+        nettoye.classification[0].alternates
+    );
+    assert_eq!(
+        nettoye.warnings,
+        vec!["categorie_hors_liste_rejetee: facture".to_string()],
+        "1 warning par occurrence rejetée (y compris alternates), wording exact"
+    );
+}
+
+#[test]
+fn alternates_toutes_hors_liste_vides_avec_warnings() {
+    // Cas extrême : suggestion conservée dont TOUTES les alternates sont
+    // hors liste → alternates: [] + un warning par occurrence (ruling :
+    // même warning, même string, par occurrence rejetée).
+    let resultat = AnalysisResult {
+        classification: vec![Suggestion {
+            code: "avenant".into(),
+            confidence: 0.11,
+            alternates: vec![
+                Alternate {
+                    code: "facture".into(),
+                    confidence: 0.03,
+                },
+                Alternate {
+                    code: "devis".into(),
+                    confidence: 0.02,
+                },
+            ],
+        }],
+        fields: Default::default(),
+        warnings: vec![],
+    };
+    let nettoye = sanitize_result(resultat, &profil_ref());
+    assert!(
+        nettoye.classification[0].alternates.is_empty(),
+        "toutes hors liste → alternates vide : {:?}",
+        nettoye.classification[0].alternates
+    );
+    assert_eq!(
+        nettoye.warnings,
+        vec![
+            "categorie_hors_liste_rejetee: facture".to_string(),
+            "categorie_hors_liste_rejetee: devis".to_string(),
+        ],
+        "un warning par alternate rejetée, ordre du résultat : {:?}",
+        nettoye.warnings
     );
 }
 

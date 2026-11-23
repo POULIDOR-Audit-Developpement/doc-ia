@@ -8,10 +8,11 @@
 //!   catégorie, codes non vides et uniques) — un profil invalide est
 //!   rejeté 422 avant toute analyse ;
 //! - [`sanitize_result`] : retire toute catégorie dont le code est absent
-//!   de la liste du profil (+ warning `categorie_hors_liste_rejetee`),
-//!   ne garde que les champs demandés (les autres sont ignorés), invalide
-//!   les dates non `YYYY-MM-DD` (`value=None` + warning
-//!   `champ_date_invalide`).
+//!   de la liste du profil — code principal ET `alternates` des
+//!   suggestions conservées (+ warning `categorie_hors_liste_rejetee` par
+//!   occurrence rejetée), ne garde que les champs demandés (les autres
+//!   sont ignorés), invalide les dates non `YYYY-MM-DD` (`value=None` +
+//!   warning `champ_date_invalide`).
 //!
 //! Wording EXACT des warnings fixé par le ruling (tests test_validation.rs).
 
@@ -71,6 +72,28 @@ pub fn sanitize_result(mut result: AnalysisResult, profile: &Profile) -> Analysi
             false
         }
     });
+    // 1bis. Alternates des suggestions CONSERVÉES : même garde, même
+    //       warning par occurrence (ruling) — un code halluciné logé dans
+    //       `alternates` traverserait sinon la garde jusqu'à
+    //       `analyses.result` puis l'app appelante. Ordre préservé
+    //       (même approche `retain` que la classification).
+    for suggestion in &mut classification {
+        let alternates = std::mem::take(&mut suggestion.alternates);
+        suggestion.alternates = alternates
+            .into_iter()
+            .filter(|alternate| {
+                if codes_profil.contains(alternate.code.as_str()) {
+                    true
+                } else {
+                    result.warnings.push(format!(
+                        "categorie_hors_liste_rejetee: {}",
+                        alternate.code
+                    ));
+                    false
+                }
+            })
+            .collect();
+    }
     result.classification = classification;
 
     // 2. Champs : seuls les champs DEMANDÉS sont gardés (les champs non
