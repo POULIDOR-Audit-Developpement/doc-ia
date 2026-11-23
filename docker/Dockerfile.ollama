@@ -1,18 +1,24 @@
 # Doc IA — image Ollama « baked offline » (pattern ia-admin/Dockerfile.ollama)
-# Le GGUF LFM2.5-1.2B-Thinking Q4_K_M (LiquidAI, HuggingFace) est TÉLÉCHARGÉ
-# AU BUILD, son sha256 est vérifié puis il est importé dans les couches de
+# Le GGUF Qwen3-1.7B Q4_K_M (unsloth, HuggingFace, licence Apache 2.0 —
+# cf. spec §13.2, ruling F-③ : LFM2.5-1.2B-Thinking écarté, licence non
+# MIT/Apache + JSON hors schéma au benchmark Lot F) est TÉLÉCHARGÉ AU
+# BUILD, son sha256 est vérifié puis il est importé dans les couches de
 # l'image via `ollama create`. Au BOOT : `ollama serve` seul — AUCUN
 # téléchargement, AUCUN `ollama pull` (cf. docker/ollama-entrypoint.sh).
 # Build : docker compose build ollama
 #        (DOCIA_MODEL_URL / DOCIA_MODEL_SHA256 : .env via compose, défauts ici)
 
-FROM ollama/ollama:latest
+# Base épinglée (ruling F-④) : `latest` peut dériver silencieusement entre
+# deux builds — 0.40.17 est la version effective du premier bake (Lot F).
+FROM ollama/ollama:0.40.17
 
 # URL + empreinte sha256 du GGUF (surchargeables via build args compose/.env).
-# Empreinte vérifiée sur le fichier HF (arbre LiquidAI/LFM2.5-1.2B-Thinking-GGUF,
-# 730 899 072 octets) ET recalculée localement après téléchargement.
-ARG DOCIA_MODEL_URL=https://huggingface.co/LiquidAI/LFM2.5-1.2B-Thinking-GGUF/resolve/main/LFM2.5-1.2B-Thinking-Q4_K_M.gguf
-ARG DOCIA_MODEL_SHA256=4a1e1824f71091f368137b6966094461019f6af3a5aadd96033bee59fc9eaeea
+# Repo unsloth/Qwen3-1.7B-GGUF tag licence HF `apache-2.0` vérifié via l'API
+# (le repo officiel Qwen/Qwen3-1.7B-GGUF, apache-2.0 aussi, ne livre qu'un
+# Q8_0 — pas de Q4_K_M) ; empreinte = oid LFS du fichier (1 107 409 472
+# octets), revérifiée par sha256sum au build ci-dessous.
+ARG DOCIA_MODEL_URL=https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf
+ARG DOCIA_MODEL_SHA256=b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897
 
 # Nom logique du modèle servi (l'API doc-ia l'appelle via DOCIA_MODEL).
 ENV DOCIA_MODEL_NAME=docia-llm
@@ -20,15 +26,17 @@ ENV DOCIA_MODEL_NAME=docia-llm
 # GGUF conservé dans l'image (/models) : le volume nommé /root/.ollama est
 # pré-rempli depuis l'image au premier montage, et l'entrypoint peut
 # recréer le modèle HORS LIGNE si le volume préexiste et est vide.
-# curl absent de la base ollama/ollama → installé ici pour le BUILD seul
-# (téléchargement du GGUF), listes apt purgées ensuite.
+# curl n'est pas dans la base ollama/ollama → installé ici uniquement pour
+# le téléchargement du GGUF AU BUILD (il reste présent dans l'image finale
+# mais n'est jamais appelé au boot — aucun réseau au runtime) ; listes apt
+# purgées ensuite.
 RUN set -eux \
     && apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /models \
-    && curl -fL --retry 3 -o /models/LFM2.5-1.2B-Thinking-Q4_K_M.gguf "${DOCIA_MODEL_URL}" \
-    && echo "${DOCIA_MODEL_SHA256}  /models/LFM2.5-1.2B-Thinking-Q4_K_M.gguf" | sha256sum -c -
+    && curl -fL --retry 3 -o /models/Qwen3-1.7B-Q4_K_M.gguf "${DOCIA_MODEL_URL}" \
+    && echo "${DOCIA_MODEL_SHA256}  /models/Qwen3-1.7B-Q4_K_M.gguf" | sha256sum -c -
 
 COPY docker/Modelfile /models/Modelfile
 

@@ -138,7 +138,7 @@ services:
       - ALL
 
   # === LLM (Ollama baked offline — cf. docker/Dockerfile.ollama) ===
-  # Le GGUF LFM2.5-1.2B-Thinking Q4_K_M est téléchargé + importé AU BUILD ;
+  # Le GGUF Qwen3-1.7B Q4_K_M (Apache 2.0) est téléchargé + importé AU BUILD ;
   # au boot, `ollama serve` seul : aucun téléchargement, aucun pull.
   # JAMAIS publié hors du réseau compose (spec §4.1) — l'API seule y parle.
   ollama:
@@ -146,8 +146,8 @@ services:
       context: .
       dockerfile: docker/Dockerfile.ollama
       args:
-        - DOCIA_MODEL_URL=${DOCIA_MODEL_URL:-https://huggingface.co/LiquidAI/LFM2.5-1.2B-Thinking-GGUF/resolve/main/LFM2.5-1.2B-Thinking-Q4_K_M.gguf}
-        - DOCIA_MODEL_SHA256=${DOCIA_MODEL_SHA256:-4a1e1824f71091f368137b6966094461019f6af3a5aadd96033bee59fc9eaeea}
+        - DOCIA_MODEL_URL=${DOCIA_MODEL_URL:-https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf}
+        - DOCIA_MODEL_SHA256=${DOCIA_MODEL_SHA256:-b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897}
     container_name: ${APP_SLUG:-doc-ia}-ollama
     restart: unless-stopped
     networks:
