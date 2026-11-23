@@ -10,6 +10,9 @@
 //!   timeout [`crate::config::Config::docia_llm_timeout_secs`] (généreux :
 //!   premier appel à froid sur CPU) ; réseau/timeout/2xx illisible →
 //!   [`OllamaError`] ;
+//! - [`OllamaClient::list_models`] : GET `{base_url}/api/tags` (Task 9,
+//!   route `/api/v1/models`) — noms des modèles installés, timeout court
+//!   de sondage ;
 //! - [`parse_llm_json`] : la sortie du modèle est INDOUVIÉE — un JSON non
 //!   conforme donne un résultat vide (jamais de panic), et tout passe
 //!   dans la garde anti-hallucination
@@ -139,6 +142,51 @@ impl OllamaClient {
             })?;
         serde_json::from_str(contenu)
             .map_err(|err| OllamaError::Reponse(format!("contenu non-JSON : {err}")))
+    }
+
+    /// GET `/api/tags` — noms des modèles installés côté Ollama (route
+    /// `/api/v1/models`, Task 9). Timeout COURT dédié au sondage : une
+    /// santé ne doit jamais bloquer [`Self::timeout`] (le LLM, lui, attend
+    /// le chargement à froid — spec §4.2). Toute erreur (réseau, timeout,
+    /// statut, JSON) remonte en [`OllamaError`] : la route la traduit en
+    /// `ollama_ok:false` (statut, PAS d'erreur HTTP).
+    pub async fn list_models(&self) -> Result<Vec<String>, OllamaError> {
+        const SONDAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let url = format!("{}/api/tags", self.base_url.trim_end_matches('/'));
+        let http = reqwest::Client::builder()
+            .timeout(SONDAGE_TIMEOUT)
+            .build()
+            .map_err(|err| OllamaError::Reseau(err.to_string()))?;
+        let reponse = http.get(&url).send().await.map_err(|err| {
+            if err.is_timeout() {
+                OllamaError::Delai
+            } else {
+                OllamaError::Reseau(err.to_string())
+            }
+        })?;
+        let statut = reponse.status();
+        if !statut.is_success() {
+            let corps = reponse.text().await.unwrap_or_default();
+            return Err(OllamaError::Statut(statut.as_u16(), corps));
+        }
+        let enveloppe: Value = reponse
+            .json()
+            .await
+            .map_err(|err| OllamaError::Reponse(err.to_string()))?;
+        enveloppe
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|modele| {
+                        modele.get("name").and_then(Value::as_str).map(str::to_string)
+                    })
+                    .collect()
+            })
+            .ok_or_else(|| {
+                OllamaError::Reponse(format!("réponse sans tableau 'models' : {enveloppe}"))
+            })
     }
 }
 

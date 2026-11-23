@@ -7,11 +7,13 @@
 //! pose lui-même ses gates auth (`route_layer`) : le socle ne connaît que
 //! l'`Extension(Arc<HubAuth>)` globale.
 
+pub mod admin;
 pub mod analyses;
 
 use std::sync::Arc;
 
-/// Routeur métier complet (Task 9 ajoutera le sous-routeur admin).
+/// Routeur métier complet : analyses (Task 8) + admin models/reprocess
+/// (Task 9).
 pub fn router(state: Arc<crate::state::AppState>) -> axum::Router {
-    analyses::router(state)
+    analyses::router(state.clone()).merge(admin::router(state))
 }
