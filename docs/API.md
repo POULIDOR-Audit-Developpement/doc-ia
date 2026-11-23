@@ -84,7 +84,7 @@ Content-Type: multipart/form-data
 | 422 | `{"error": "…"}` (`Champ 'file' requis`, `Champ 'profile' requis`, profil illisible ou invalide) | Requête malformée — AUCUNE écriture en base |
 
 Règles de validation du profil : ≥ 1 catégorie, codes uniques, types de champs
-`text|date`, locale supportée (défaut `fra`).
+`text|date`, locale acceptée, ignorée en v0.1 (langue OCR fixée `fra`).
 
 ## GET /api/v1/analyses/{id}
 
@@ -126,7 +126,7 @@ contre-productive.
 ```json
 GET /api/v1/models
 → 200 :
-{"active": "docia-llm", "installed": ["docia-llm"], "ollama_ok": true}
+{"active": "docia-llm", "installed": ["docia-llm:latest"], "ollama_ok": true}
 ```
 
 - `active` : modèle servi par la config (`DOCIA_MODEL`, défaut `docia-llm` =

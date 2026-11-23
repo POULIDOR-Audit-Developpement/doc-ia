@@ -57,6 +57,9 @@ pub fn router(state: Arc<AppState>) -> Router {
     let m2m = Router::new()
         .route("/api/v1/models", get(models))
         .route("/api/v1/analyses/{id}/reprocess", post(reprocess))
+        // DÉCLARATIF : cette extension n'est jamais extraite par les handlers
+        // (le gate effectif est le composite `autorise_console` en tête de
+        // handler, 403 byte-exact socle) — ne pas s'y fier pour sécuriser.
         .route_layer(Extension(require_service_account()));
     let console = Router::new()
         .route("/api/v1/admin/analyses", get(admin_analyses))
