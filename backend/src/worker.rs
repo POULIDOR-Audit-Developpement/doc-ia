@@ -13,7 +13,7 @@
 //!    'pending' AND next_attempt_at <= now()`, l'analyse passe `running`
 //!    et le chemin source est LU dans [`AppState::temp_paths`] (clone —
 //!    ruling D-③ du fix round 1 : l'entrée n'est retirée qu'à l'état
-//!    terminal) ;
+//!    terminal, où le fichier source est AUSSI supprimé — ruling E-①) ;
 //! 3. traitement ([`run_once`]) : le [`Processor`] reçoit le chemin,
 //!    retourne texte + propositions ([`ProcessorOutput`]) persistés
 //!    TOUS LES DEUX dans le JSONB `analyses.result` (ruling 5), ou
@@ -363,7 +363,7 @@ async fn persist_success(
         return;
     }
     // État terminal atteint (done) : retrait de l'entrée temp_paths (D-③).
-    retirer_chemin_source(state, analysis_id);
+    retirer_chemin_source(state, analysis_id).await;
     let _ = complete_job(state, job_id).await;
     info!(
         "📄 Analyse {analysis_id} : {} catégorie(s), {} champ(s) suggéré(s), {} octets de texte",
@@ -394,7 +394,7 @@ async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str,
         error!("❌ Analyse {analysis_id} : écriture 'skipped' impossible : {err}");
     } else {
         // État terminal atteint (skipped) : retrait de l'entrée (D-③).
-        retirer_chemin_source(state, analysis_id);
+        retirer_chemin_source(state, analysis_id).await;
     }
     let _ = complete_job(state, job_id).await;
     info!("📄 Analyse {analysis_id} ignorée ({raison}) — état final skipped");
@@ -404,12 +404,30 @@ async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str,
 /// l'analyse atteint un état terminal (done / skipped / error après
 /// épuisement des retries) — le fichier source ne servira plus. Le claim,
 /// lui, CLONE l'entrée : les attempts intermédiaires la conservent.
-fn retirer_chemin_source(state: &Arc<AppState>, analysis_id: &str) {
-    state
+/// Ruling E-① : le fichier lui-même est SUPPRIMÉ EN PLUS (`remove_file`
+/// best-effort — erreur loggée, non fatale : l'entrée carte est déjà
+/// retirée, un échec de purge ne doit pas casser la fin du traitement ;
+/// absent = déjà parti, rien à logguer).
+async fn retirer_chemin_source(state: &Arc<AppState>, analysis_id: &str) {
+    let path = state
         .temp_paths
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(analysis_id);
+    let Some(path) = path else { return };
+    match tokio::fs::remove_file(&path).await {
+        Ok(()) => {
+            debug!(
+                "🗑️ Analyse {analysis_id} : fichier source {} supprimé (état terminal)",
+                path.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warn!(
+            "⚠️ Analyse {analysis_id} : suppression du fichier source {} impossible (non fatale) : {err}",
+            path.display()
+        ),
+    }
 }
 
 /// Abandon immédiat (fichier source introuvable — ruling D-② conservé) :
@@ -475,7 +493,7 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
         }
         set_analysis_error(state, analysis_id, err).await;
         // État terminal atteint (error après épuisement) : retrait (D-③).
-        retirer_chemin_source(state, analysis_id);
+        retirer_chemin_source(state, analysis_id).await;
         error!(
             "❌ Job {job_id} (analyse {analysis_id}) : échec définitif après \
              {new_attempts} tentatives : {err}"

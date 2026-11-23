@@ -10,7 +10,10 @@ description = "Service d'intelligence documentaire du parc POULIDOR : classifica
 
 [dependencies]
 hub-client = { path = "hub-client" }
-axum = "0.8"
+# Extracteur Multipart du POST /api/v1/analyses (Task 8) — feature déjà
+# active transitivement via hub-client (backup restore), déclarée ici
+# explicitement (on ne dépend jamais d'une unification de features).
+axum = { version = "0.8", features = ["multipart"] }
 # Extraction poppler/tesseract en subprocess (extraction.rs) : tokio
 # `process` ci-dessus + tempdir RUNTIME (pages rasterisées avant OCR) —
 # passe de [dev-dependencies] à [dependencies] avec la Task 4.

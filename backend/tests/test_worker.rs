@@ -102,7 +102,9 @@ struct Bench {
 }
 
 /// Base jetable + migrations + AppState doc-ia (socle avec pool injecté —
-/// aucune initialisation Hub nécessaire pour le worker). `None` → skip.
+/// aucune initialisation Hub nécessaire pour le worker ; le processor de
+/// l'état est un stub, `run_once` reçoit le sien explicitement). `None` →
+/// skip.
 async fn bench() -> Option<Bench> {
     let Some(db) = setup_test_db().await else { return None };
     let pool = fresh_pool(&db.url).await;
@@ -111,7 +113,8 @@ async fn bench() -> Option<Bench> {
         Arc::new(hub_client::config::Config::from_map(&map(&[]))),
         pool.clone(),
     );
-    let state = AppState::new(socle, Arc::new(Config::from_map(&map(&[]))));
+    let stub = Arc::new(StubProcessor { mode: StubMode::Succes }) as Arc<dyn Processor>;
+    let state = AppState::new(socle, Arc::new(Config::from_map(&map(&[]))), stub);
     Some(Bench {
         pool,
         state,

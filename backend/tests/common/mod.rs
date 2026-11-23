@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::request::Request;
 use axum::http::{header::AUTHORIZATION, StatusCode};
@@ -44,6 +45,8 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use doc_ia::items::items_router;
+use doc_ia::types::{AnalysisResult, FieldSuggestion, Suggestion};
+use doc_ia::worker::{Processor, ProcessorOutput};
 use hub_client::app::create_router;
 use hub_client::config::Config;
 use hub_client::database::apply_migrations;
@@ -112,6 +115,127 @@ pub fn token_for(key: &RsaPrivateKey, sub: &str, role: &str) -> String {
             "roles": [],
         }),
     )
+}
+
+/// JWT service-account M2M (claim `type: "service"`) — reconnu par
+/// `TokenPayload::is_service_account` (trois signaux socle : type de token,
+/// claim `roles` portant `service_account`, rôle app `service`) ; c'est le
+/// gate `require_service_account()` exigé sur les routes /api/v1 (Task 8,
+/// ruling 3).
+pub fn service_token_for(key: &RsaPrivateKey, sub: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    encode_token(
+        key,
+        "kid-test",
+        json!({
+            "sub": sub,
+            "apps": {"doc-ia": "service"},
+            "type": "service",
+            "exp": now + 600,
+            "iat": now,
+            "jti": "t1",
+            "roles": [],
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Multipart (Task 8) — construction minimale, boundary fixe en test
+// ---------------------------------------------------------------------------
+
+/// Boundary fixe (les tests n'ont aucun risque de collision de contenu).
+pub const MULTIPART_BOUNDARY: &str = "dociatestboundary42";
+
+/// Partie d'un corps multipart/FormData : fichier (`filename` + content-type)
+/// ou champ texte.
+pub struct MpPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+/// Partie fichier du champ `file` (contrat doc-ia : 1 fichier par POST).
+pub fn file_part(
+    name: &str,
+    filename: &str,
+    content_type: &str,
+    bytes: impl Into<Vec<u8>>,
+) -> MpPart {
+    MpPart {
+        name: name.to_string(),
+        filename: Some(filename.to_string()),
+        content_type: Some(content_type.to_string()),
+        bytes: bytes.into(),
+    }
+}
+
+/// Champ texte du formulaire (le champ `profile` = JSON string).
+pub fn text_part(name: &str, value: &str) -> MpPart {
+    MpPart {
+        name: name.to_string(),
+        filename: None,
+        content_type: None,
+        bytes: value.as_bytes().to_vec(),
+    }
+}
+
+/// Requête POST multipart/FormData, corps construit à la main (style multer) —
+/// même shape que ce que produirait un navigateur (`FormData` JS).
+/// `token: None` → aucune entête Authorization (401 sans token).
+pub fn multipart_request(uri: &str, token: Option<&str>, parts: &[MpPart]) -> Request<Body> {
+    let mut body: Vec<u8> = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("--{}\r\n", MULTIPART_BOUNDARY).as_bytes());
+        match (&part.filename, &part.content_type) {
+            (Some(filename), Some(ct)) => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                        part.name, filename
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            (Some(filename), None) => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                        part.name, filename
+                    )
+                    .as_bytes(),
+                );
+            }
+            _ => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n",
+                        part.name
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{}--\r\n", MULTIPART_BOUNDARY).as_bytes());
+
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
+        );
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    builder
+        .body(Body::from(body))
+        .expect("requête multipart")
 }
 
 pub async fn serve(router: Router, req: Request<Body>) -> (StatusCode, Value) {
@@ -269,6 +393,88 @@ pub async fn received_count(server: &MockServer, verb: &str, route: &str) -> usi
 /// remplacement du démo items par les routes analyses).
 pub fn app_router(state: Arc<AppState>) -> Router {
     create_router(state.clone(), items_router(state))
+}
+
+// ---------------------------------------------------------------------------
+// Banc d'essai API (Task 8+) — socle JWKS + état doc-ia + routeur métier
+// ---------------------------------------------------------------------------
+
+/// Processeur STUB des tests API : succès fixe (la logique métier réelle est
+/// la Task 7, testée par test_processor.rs — ici seul le contrat route ↔
+/// worker est en jeu). Porte le même résultat que le stub de test_worker.rs.
+pub struct StubProcessor;
+
+#[async_trait]
+impl Processor for StubProcessor {
+    async fn process(
+        &self,
+        _analysis_id: &str,
+        _profile: &doc_ia::types::Profile,
+        _temp_path: &std::path::Path,
+    ) -> Result<ProcessorOutput, doc_ia::worker::ProcessorError> {
+        Ok(ProcessorOutput {
+            result: AnalysisResult {
+                classification: vec![Suggestion {
+                    code: "contrat".into(),
+                    confidence: 0.9,
+                    alternates: vec![],
+                }],
+                fields: std::collections::HashMap::from([(
+                    "titre".to_string(),
+                    FieldSuggestion {
+                        value: Some("Contrat X".into()),
+                        confidence: 0.8,
+                    },
+                )]),
+                warnings: vec![],
+            },
+            text: "CONTRAT DE TRAVAIL — texte extrait du document.".into(),
+        })
+    }
+}
+
+/// Banc d'essai des tests API : base jetable + migrations + socle JWKS
+/// (wiremock) + état doc-ia (processor injecté) + routeur complet — même
+/// assemblage que main.rs (`create_router(socle, routes::router(state))`).
+pub struct BenchApi {
+    pub pool: PgPool,
+    /// État doc-ia (extras : temp_paths, cfg, processor).
+    pub state: Arc<doc_ia::state::AppState>,
+    pub router: Router,
+    pub server: MockServer,
+    pub key: RsaPrivateKey,
+    pub db_name: String,
+}
+
+/// Montage du banc : `extras` complète la config test (DOCIA_* — ex.
+/// `DOCIA_MAX_FILE_BYTES` réduit pour tester le 413 sans vrai gros fichier,
+/// `DOCIA_OLLAMA_URL` pointé sur le wiremock pour /api/tags). `None` → skip
+/// gracieux (DB absente).
+pub async fn bench_api(
+    extras: &[(&str, &str)],
+    processor: Arc<dyn Processor>,
+) -> Option<BenchApi> {
+    let Some(db) = setup_test_db().await else { return None };
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let server = MockServer::start().await;
+    let mut cfg_map = test_config(&server);
+    for (key, value) in extras {
+        cfg_map.insert(key.to_string(), value.to_string());
+    }
+    let key = generate_key();
+    let socle = state_with_jwks(&server, pool.clone(), &key, cfg_map.clone()).await;
+    let docia_cfg = Arc::new(doc_ia::config::Config::from_map(&cfg_map));
+    let state = doc_ia::state::AppState::new(socle.clone(), docia_cfg, processor);
+    let router = create_router(socle, doc_ia::routes::router(state.clone()));
+    Some(BenchApi {
+        pool,
+        state,
+        router,
+        server,
+        key,
+        db_name: db.name,
+    })
 }
 
 // ---------------------------------------------------------------------------
