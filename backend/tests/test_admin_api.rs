@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Admin doc-ia (Task 9, plan 2026-11-23-doc-ia-v0.1) — `GET
+//! /api/v1/models` et `POST /api/v1/analyses/{id}/reprocess` sur base
+//! PostgreSQL jetable + wiremock (harness commun) :
+//!
+//! - models : GET `{ollama}/api/tags` → 200 `{active, installed,
+//!   ollama_ok:true}` avec le modèle actif (`DOCIA_MODEL`) présent dans la
+//!   liste ; ollama injoignable → 200 `ollama_ok:false` (statut, PAS
+//!   d'erreur HTTP) ;
+//! - reprocess d'une analyse `done` → 202 puis GET : `pending`,
+//!   `result:null`, `error:null`, `finished_at:null` ; nouvelle ligne job
+//!   (2 jobs au total) ; colonne `warnings` resetée `'[]'` ;
+//! - reprocess d'un id inconnu → 404.
+//!
+//! Task 11 (Lot G) — console :
+//! - `GET /api/v1/admin/analyses?status=` : 200 liste (shape id/status/
+//!   processor/created_at/finished_at, created_at DESC), filtre statut,
+//!   plafond SELECT 100 ; rôle app admin STRICT — 403 socle byte-exact
+//!   sans rôle, 401 sans token ;
+//! - models/reprocess : ouverts au rôle app ADMIN de la console (composite
+//!   service OU admin) — tokens service toujours admis (régression), rôle
+//!   user simple → 403 socle byte-exact.
+//!
+//! NB : le wiremock Ollama est un serveur DÉDIÉ (le banc crée le sien pour
+//! le Hub/JWKS — URI connue seulement après son montage, on la passe donc
+//! en extras via un serveur externe).
+
+mod common;
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use common::{
+    bench_api, file_part, multipart_request, request, service_token_for, serve, text_part,
+    StubProcessor,
+};
+use doc_ia::worker::run_once;
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Profil valide minimal (POST de l'analyse d'amorce du test reprocess).
+fn profil_json() -> Value {
+    json!({
+        "categories": [{"code": "contrat", "label": "Contrat", "description": null}],
+        "fields": [],
+        "locale": "fra"
+    })
+}
+
+/// Soumet une analyse via l'API et la fait converger `done` (run_once +
+/// StubProcessor). Retourne l'id.
+async fn soumet_et_termine(bench: &common::BenchApi) -> String {
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = multipart_request(
+        "/api/v1/analyses",
+        Some(&token),
+        &[
+            file_part("file", "contrat.pdf", "application/pdf", b"%PDF-1.4 test".to_vec()),
+            text_part("profile", &profil_json().to_string()),
+        ],
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "POST d'amorce : {body}");
+    let id = body["id"].as_str().expect("id présent").to_string();
+    assert!(
+        run_once(&bench.state, Arc::new(StubProcessor)).await,
+        "le job d'amorce a été traité"
+    );
+    id
+}
+
+#[tokio::test]
+async fn models_liste_les_modeles_installes_avec_le_modele_actif() {
+    // Ollama simulé : serveur wiremock DÉDIÉ (URI connue avant le banc).
+    let ollama = MockServer::start().await;
+    let Some(bench) = bench_api(
+        &[
+            ("DOCIA_MODEL", "lfm2-1.2b-thinking"),
+            ("DOCIA_OLLAMA_URL", &ollama.uri()),
+        ],
+        Arc::new(StubProcessor),
+    )
+    .await
+    else {
+        return;
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {"name": "lfm2-1.2b-thinking"},
+                {"name": "llama3.2:1b"},
+            ]
+        })))
+        .mount(&ollama)
+        .await;
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request("GET", "/api/v1/models", Some(&token), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["active"], "lfm2-1.2b-thinking");
+    assert_eq!(body["ollama_ok"], true);
+    let installed = body["installed"].as_array().expect("installed est un tableau");
+    assert!(
+        installed.iter().any(|m| m == "lfm2-1.2b-thinking"),
+        "le modèle actif est installé : {body}"
+    );
+    assert_eq!(installed.len(), 2, "noms extraits de /api/tags : {body}");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn models_ollama_injoignable_repond_200_ollama_ok_false() {
+    // Port loopback sans service : connexion refusée immédiate. DOCIA_MODEL
+    // posé explicitement : le test porte la LECTURE de la config, pas la
+    // valeur du défaut (le swap Lot F2 a changé le défaut → l'assert
+    // lfm2… codée en dur était devenue fragile, défaut pré-existant à Lot G).
+    let Some(bench) = bench_api(
+        &[
+            ("DOCIA_MODEL", "lfm2-1.2b-thinking"),
+            ("DOCIA_OLLAMA_URL", "http://127.0.0.1:1"),
+        ],
+        Arc::new(StubProcessor),
+    )
+    .await
+    else {
+        return;
+    };
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request("GET", "/api/v1/models", Some(&token), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    // STATUT, pas d'erreur : la santé du modèle ne casse jamais l'endpoint.
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["ollama_ok"], false);
+    assert_eq!(body["installed"], json!([]));
+    assert_eq!(body["active"], "lfm2-1.2b-thinking", "modèle actif de la config");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn reprocess_done_vers_pending_result_null_et_nouveau_job() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet_et_termine(&bench).await;
+
+    // Avant reprocess : done + résultat + finished_at posé + 1 seul job.
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request("GET", &format!("/api/v1/analyses/{id}"), Some(&token), None);
+    let (_, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(body["status"], "done", "amorce convergée done : {body}");
+
+    // Reprocess → 202 {id, status:"pending"}.
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/reprocess"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body : {body}");
+    assert_eq!(body["id"], id.as_str());
+    assert_eq!(body["status"], "pending");
+
+    // GET après reprocess : reset complet (ruling 4 + brief Task 9).
+    let req = request("GET", &format!("/api/v1/analyses/{id}"), Some(&token), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["result"], Value::Null, "ancien résultat écrasé");
+    assert_eq!(body["error"], Value::Null);
+    assert_eq!(body["finished_at"], Value::Null);
+
+    // En base : warnings resetée '[]' + NOUVEAU job (2 jobs pour l'analyse).
+    let (warnings,): (Value,) = sqlx::query_as("SELECT warnings FROM analyses WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("lecture warnings");
+    let (jobs,): (i64,) = sqlx::query_as("SELECT count(*) FROM jobs WHERE analysis_id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("count jobs");
+    assert_eq!(warnings, json!([]), "warnings resetée '[]'");
+    assert_eq!(jobs, 2, "un NOUVEAU job a été créé (ancien job done conservé)");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn reprocess_inconnu_404() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        "/api/v1/analyses/id-inconnu/reprocess",
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body : {body}");
+    common::teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/admin/analyses (Task 11, Lot G) — liste console admin
+// ---------------------------------------------------------------------------
+
+/// Soumet une analyse via l'API SANS la faire converger (reste `pending`).
+async fn soumet(bench: &common::BenchApi) -> String {
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = multipart_request(
+        "/api/v1/analyses",
+        Some(&token),
+        &[
+            file_part("file", "contrat.pdf", "application/pdf", b"%PDF-1.4 test".to_vec()),
+            text_part("profile", &profil_json().to_string()),
+        ],
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "POST d'amorce : {body}");
+    body["id"].as_str().expect("id présent").to_string()
+}
+
+#[tokio::test]
+async fn admin_liste_les_analyses_recentes_avec_filtre_statut() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id_done = soumet_et_termine(&bench).await;
+    let id_pending = soumet(&bench).await;
+
+    // Console : token utilisateur rôle app admin (Route interne — PAS M2M).
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    // Sans filtre : les deux analyses, created_at DESC (pending soumise en
+    // dernier → première ligne).
+    let req = request("GET", "/api/v1/admin/analyses", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let rows = body.as_array().expect("la liste est un tableau JSON");
+    assert_eq!(rows.len(), 2, "les deux analyses : {body}");
+    for champ in ["id", "status", "processor", "created_at", "finished_at"] {
+        assert!(rows[0].get(champ).is_some(), "champ {champ} présent : {body}");
+    }
+    assert_eq!(rows[0]["id"], id_pending.as_str(), "created_at DESC : {body}");
+    assert_eq!(rows[0]["status"], "pending");
+    assert_eq!(rows[0]["finished_at"], Value::Null, "pending non terminée");
+    assert_eq!(rows[1]["id"], id_done.as_str());
+    assert_eq!(rows[1]["status"], "done");
+    assert!(rows[1]["finished_at"].is_string(), "done horodatée : {body}");
+
+    // Filtre ?status=done : la ligne done seule, même shape.
+    let req = request("GET", "/api/v1/admin/analyses?status=done", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let rows = body.as_array().expect("la liste est un tableau JSON");
+    assert_eq!(rows.len(), 1, "filtre statut : {body}");
+    assert_eq!(rows[0]["id"], id_done.as_str());
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn admin_liste_plafonne_a_100_lignes() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    // 105 inserts directs (le plafond SELECT est une clause SQL — pas besoin
+    // de 105 POST multipart pour la prouver). `profile` NOT NULL : JSON vide.
+    for n in 0..105 {
+        sqlx::query("INSERT INTO analyses (id, processor, profile) VALUES ($1, 'text-v1', '{}'::jsonb)")
+            .bind(format!("analyse-{n:03}"))
+            .execute(&bench.pool)
+            .await
+            .expect("insert d'amorce");
+    }
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request("GET", "/api/v1/admin/analyses", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let rows = body.as_array().expect("la liste est un tableau JSON");
+    assert_eq!(rows.len(), 100, "SELECT recent 100 : {body}");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn admin_analyses_refuse_sans_role_admin() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+
+    // Token utilisateur SANS rôle admin → 403 socle byte-exact (RoleGuard).
+    let user = common::token_for(&bench.key, "alice", "user");
+    let req = request("GET", "/api/v1/admin/analyses", Some(&user), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body : {body}");
+    assert_eq!(
+        body["detail"],
+        "Rôle insuffisant. Requis: admin, Actuel: user",
+        "message socle : {body}"
+    );
+
+    // Sans token → 401 (HubUser : bearer absent).
+    let req = request("GET", "/api/v1/admin/analyses", None, None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body : {body}");
+    assert!(body["detail"].as_str().is_some(), "401 auth socle : {body}");
+    common::teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Console : models/reprocess ouverts au rôle admin (Task 11 — la console
+// frontend appelle ces endpoints avec le token UTILISATEUR, pas un token
+// service M2M). Le composite socle-parité : service OU rôle app ≥ admin
+// (pattern ged-am domain.rs). Les tokens service restent admis (tests
+// ci-dessus = régression).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn models_accessible_au_role_admin_refuse_au_user_simple() {
+    let ollama = MockServer::start().await;
+    let Some(bench) = bench_api(
+        &[
+            ("DOCIA_MODEL", "lfm2-1.2b-thinking"),
+            ("DOCIA_OLLAMA_URL", &ollama.uri()),
+        ],
+        Arc::new(StubProcessor),
+    )
+    .await
+    else {
+        return;
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "lfm2-1.2b-thinking"}]
+        })))
+        .mount(&ollama)
+        .await;
+
+    // Rôle app admin → 200 (console).
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request("GET", "/api/v1/models", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["ollama_ok"], true);
+
+    // Rôle user (pas admin) → 403 socle byte-exact.
+    let user = common::token_for(&bench.key, "alice", "user");
+    let req = request("GET", "/api/v1/models", Some(&user), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body : {body}");
+    assert_eq!(
+        body["detail"],
+        "Rôle insuffisant. Requis: admin, Actuel: user",
+        "message socle : {body}"
+    );
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn reprocess_accessible_au_role_admin() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet_et_termine(&bench).await;
+
+    // Reprocess DEPUIS LA CONSOLE (token utilisateur admin) → 202.
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/reprocess"),
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body : {body}");
+    assert_eq!(body["status"], "pending");
+    common::teardown_db(&bench.db_name).await;
+}

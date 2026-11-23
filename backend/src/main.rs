@@ -3,13 +3,16 @@
 
 //! Point d'entrée du squelette d'app fine Rust — usage piné (ruling G4) :
 //!
-//! 1. `AppState::build` (pool best-effort, mode dégradé si Hub down) ;
-//! 2. `run_lifespan(state, shutdown_rx)` — register en TÂCHE DE FOND, le
-//!    serveur démarre toujours (fix I2) ;
-//! 3. **serve IMMÉDIAT** `axum::serve(listener, create_router(state,
-//!    items_router(state)))` — l'app répond dès le bind, le register
-//!    continue en arrière-plan ;
-//! 4. à SIGTERM/SIGINT : `shutdown_tx.send(true)` (aborte le register en
+//! 1. `AppState::build` du socle (pool best-effort, mode dégradé si Hub
+//!    down), état métier doc-ia par-dessus (`AppState::new` + processor
+//!    `text-v1` injecté) ;
+//! 2. `worker::spawn` — boucle d'analyses en fond (no-op si
+//!    `DOCIA_WORKER_ENABLED=0`) ;
+//! 3. `run_lifespan(state.socle, shutdown_rx)` — register en TÂCHE DE FOND,
+//!    le serveur démarre toujours (fix I2) ;
+//! 4. **serve IMMÉDIAT** `axum::serve(listener, create_router(socle,
+//!    routes::router(state)))` — l'app répond dès le bind ;
+//! 5. à SIGTERM/SIGINT : `shutdown_tx.send(true)` (aborte le register en
 //!    cours) → axum termine les requêtes en vol → `stop_lifespan` (join des
 //!    handles, stop worker outbox, purge, fermeture du pool).
 //!
@@ -22,11 +25,14 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use doc_ia::items::items_router;
+use doc_ia::config::Config as DociaConfig;
+use doc_ia::processor::TextV1;
+use doc_ia::routes;
+use doc_ia::state::AppState;
+use doc_ia::worker::{self, Processor};
 use hub_client::app::{create_router, run_lifespan, stop_lifespan};
 use hub_client::config::Config;
 use hub_client::logging::init_logging;
-use hub_client::state::AppState;
 
 /// Port d'écoute du conteneur (défaut 8000 — convention socle/API_PORT).
 const BIND_ADDR: &str = "0.0.0.0:8000";
@@ -52,22 +58,33 @@ fn main() {
 }
 
 async fn run() {
-    // 1. Config + état (pool best-effort — DB absente au boot = mode
-    //    dégradé, les routes DB répondront 500 jusqu'à ce qu'elle revienne).
+    // 1. Configs (socle + extras DOCIA) + états : socle d'abord (pool
+    //    best-effort — DB absente au boot = mode dégradé, les routes DB
+    //    répondront 500 jusqu'à ce qu'elle revienne), puis état métier
+    //    doc-ia par-dessus (processor injecté — ruling E-②).
     let cfg = Arc::new(Config::from_env());
-    let state = match AppState::build(cfg).await {
-        Ok(state) => state,
+    let socle = match hub_client::state::AppState::build(cfg).await {
+        Ok(socle) => socle,
         Err(err) => {
-            error!("❌ Assemblage AppState impossible : {err}");
+            error!("❌ Assemblage AppState socle impossible : {err}");
             std::process::exit(1);
         }
     };
+    let docia_cfg = Arc::new(DociaConfig::from_env());
+    // Processeur actif (registre `DOCIA_PROCESSOR`, v0.1 = text-v1) : client
+    // Ollama construit UNE SEULE FOIS ici (ruling 4) et partagé par le
+    // worker et l'état métier.
+    let processor: Arc<dyn Processor> = Arc::new(TextV1::new((*docia_cfg).clone()));
+    let state = AppState::new(socle, docia_cfg, processor.clone());
+    // 2. Worker doc-ia en tâche de fond — no-op si DOCIA_WORKER_ENABLED=0
+    //    (contrat `spawn`, parité GED_WORKER_ENABLED ged-am).
+    worker::spawn(state.clone(), processor);
 
-    // 2. Lifespan (register en fond, migrations, outbox, time-sync).
+    // 3. Lifespan (register en fond, migrations, outbox, time-sync).
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let handles = run_lifespan(state.clone(), shutdown_rx).await;
+    let handles = run_lifespan(state.socle.clone(), shutdown_rx).await;
 
-    // 3. Serve IMMÉDIAT (usage piné G4) : le bind précède tout endpoint
+    // 4. Serve IMMÉDIAT (usage piné G4) : le bind précède tout endpoint
     //    bloquant — l'app sert même Hub injoignable.
     let listener = match TcpListener::bind(BIND_ADDR).await {
         Ok(listener) => listener,
@@ -76,7 +93,7 @@ async fn run() {
             std::process::exit(1);
         }
     };
-    let router = create_router(state.clone(), items_router(state.clone()));
+    let router = create_router(state.socle.clone(), routes::router(state.clone()));
     info!("🌐 API en écoute sur http://{BIND_ADDR} (serve immédiat)");
 
     if let Err(err) = axum::serve(listener, router)
@@ -86,10 +103,10 @@ async fn run() {
         error!("❌ Serveur : {err}");
     }
 
-    // 4. Arrêt propre : join des handles (register/time-sync), stop worker
+    // 5. Arrêt propre : join des handles (register/time-sync), stop worker
     //    outbox, purge best-effort, fermeture du pool (parité shutdown
     //    create_app Python).
-    stop_lifespan(&state, handles).await;
+    stop_lifespan(&state.socle, handles).await;
 }
 
 /// SIGTERM (docker stop) / SIGINT (Ctrl-C) → `shutdown_tx.send(true)` : le

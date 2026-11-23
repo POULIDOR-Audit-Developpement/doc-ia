@@ -37,8 +37,12 @@ WORKDIR /app
 
 # curl : healthcheck compose (/api/health). ca-certificates : stock
 # d'autorités pour le TLS sortant vers le Hub (register / M2M / JWKS).
+# poppler-utils (pdftotext) + tesseract-ocr(-fra) : extraction texte du
+# processeur text-v1 (Lot C) — requis AU RUNTIME dans le conteneur
+# (ruling C-② ; les tests host passent via un bundle local, pas l'image).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends \
+        curl ca-certificates poppler-utils tesseract-ocr tesseract-ocr-fra \
     && rm -rf /var/lib/apt/lists/*
 
 # Version exposée par /api/health (hub_client.config.app_version lit

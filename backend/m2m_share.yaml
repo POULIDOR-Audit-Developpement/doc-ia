@@ -1,0 +1,75 @@
+# ============================================================
+# Allowlist de partage IA — m2m_share.yaml (doc-ia)
+# ============================================================
+# Format socle (cf. hub_socle/m2m_share.yaml.example ; miroir Rust :
+# hub-client embarquée — contrat identique au socle Python).
+# Défaut fermé : seuls les endpoints déclarés ici portent `shared: True`
+# dans le catalogue M2M (GET /api/m2m/catalog).
+#
+# Contrat v0.1 (spec §5 — docs/superpowers/specs/2026-11-23-doc-ia-design.md).
+# Le service est générique : la taxonomie (catégories + champs) vient de
+# l'app appelante. Premier consommateur : ged-am (v0.4.0).
+# Auth : tokens M2M service-account du Hub — l'authentification des routes
+# n'est JAMAIS modifiée par ce fichier (annotation `shared` uniquement).
+# ============================================================
+share:
+  - path: /api/v1/analyses
+    method: POST
+    ia:
+      description: "Soumet un document (PDF natif, PDF scanné, image) à une analyse documentaire : classification parmi les catégories fournies par l'app appelante + extraction de champs (titre, dates…). Réponse 202 {id, status: \"pending\"} — résultat à consulter via GET /api/v1/analyses/{id}. Formats non analysables (Office, archives, vidéos) → status \"skipped\" + warning."
+      example: |
+        POST /api/v1/analyses
+        multipart :
+          file     binaire (≤ DOCIA_MAX_FILE_BYTES, défaut 50 Mo)
+          profile  JSON string :
+            {
+              "categories": [{"code": "contrat", "label": "Contrat", "description": "…"}, …],
+              "fields":     [{"name": "titre", "type": "text"}, {"name": "date_debut", "type": "date"}, …],
+              "locale":     "fra"
+            }
+      name: "Analyser un document"
+      klass: "write"
+
+  - path: /api/v1/analyses/{id}
+    method: GET
+    ia:
+      description: "Consulte le résultat d'une analyse : statut (pending|running|done|error|skipped), résultat complet niché sous \"result\" (texte extrait + classification avec niveaux de confiance auto-déclarés, champs extraits typés, warnings — ex. categorie_hors_liste_rejetee, texte_insuffisant, format_non_supporte), error si status \"error\". 404 si l'identifiant est inconnu."
+      example: |
+        GET /api/v1/analyses/{id}
+        → 200 :
+        {
+          "id": "…", "status": "done", "processor": "text-v1",
+          "result": {
+            "text": "CONTRAT DE TRAVAIL — …",
+            "classification": [{"code": "contrat", "confidence": 0.87,
+                                "alternates": [{"code": "avenant", "confidence": 0.09}]}],
+            "fields": {"titre": {"value": "…", "confidence": 0.81},
+                       "date_debut": {"value": "2026-01-15", "confidence": 0.9}},
+            "warnings": []
+          },
+          "error": null,
+          "created_at": "…", "finished_at": "…"
+        }
+      name: "Consulter le résultat d'une analyse"
+      klass: "read"
+
+  - path: /api/v1/models
+    method: GET
+    ia:
+      description: "Santé du modèle : modèle actif (config DOCIA_MODEL, défaut docia-llm = Qwen3-1.7B, licence Apache 2.0), modèles installés Ollama et joignabilité du service (à froid, le premier appel charge le modèle — jusqu'à ~60-120 s sur CPU). Ollama injoignable → 200 avec ollama_ok:false (statut, jamais une erreur HTTP)."
+      example: |
+        GET /api/v1/models
+        → 200 :
+        {"active": "docia-llm", "installed": ["docia-llm:latest"], "ollama_ok": true}
+      name: "État du modèle d'analyse"
+      klass: "read"
+
+  - path: /api/v1/analyses/{id}/reprocess
+    method: POST
+    ia:
+      description: "Ré-analyse un document déjà soumis (admin) : reset du résultat (result=null, error=null, status=\"pending\") + nouveau job, 202 {\"id\": …, \"status\": \"pending\"}. v0.1 : le fichier source est purgé dès l'état terminal — un reprocess d'une analyse déjà terminale (done/skipped/error) converge donc \"fichier_source_introuvable\" ; pour ré-analyser un document clos, re-poster un nouveau POST /api/v1/analyses avec le fichier. Les validations côté app appelante restent chez l'appelante (doc-ia n'écrase que SON résultat)."
+      example: |
+        POST /api/v1/analyses/{id}/reprocess
+        → 202 {"id": "…", "status": "pending"}
+      name: "Ré-analyser un document"
+      klass: "write"

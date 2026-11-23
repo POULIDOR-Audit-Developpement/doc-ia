@@ -10,8 +10,17 @@ description = "Service d'intelligence documentaire du parc POULIDOR : classifica
 
 [dependencies]
 hub-client = { path = "hub-client" }
-axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+# Extracteur Multipart du POST /api/v1/analyses (Task 8) — feature déjà
+# active transitivement via hub-client (backup restore), déclarée ici
+# explicitement (on ne dépend jamais d'une unification de features).
+axum = { version = "0.8", features = ["multipart"] }
+# Extraction poppler/tesseract en subprocess (extraction.rs) : tokio
+# `process` ci-dessus + tempdir RUNTIME (pages rasterisées avant OCR) —
+# passe de [dev-dependencies] à [dependencies] avec la Task 4.
+# `fs` + `io-util` ajoutés avec la Task 7 (copie du fichier source vers le
+# TempDir du processeur + lecture magic bytes, async — pas de blocage du
+# runtime sur un copy disque).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "fs", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -19,13 +28,51 @@ tracing = "0.1"
 num_cpus = "1"
 # id VARCHAR(36) uuid4 (miroir str(uuid.uuid4()) du template).
 uuid = { version = "1", features = ["v4"] }
+# Lecture .env des extras DOCIA_* (Config::from_env — même pattern que la
+# config socle hub-client, déjà dépendante de dotenvy).
+dotenvy = "0.15"
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
     "chrono",
     "macros",
+    # JSONB (profile/result/warnings des analyses — bind/decode
+    # serde_json::Value, même spec que ged-am metadata).
+    "json",
 ] }
+
+# Extraction poppler/tesseract en subprocess (extraction.rs) : tokio
+# `process` ci-dessus + tempdir RUNTIME (pages rasterisées avant OCR) —
+# passe de [dev-dependencies] à [dependencies] avec la Task 4.
+tempfile = "3"
+# Moteur JSON du client Ollama (ollama.rs, Task 5) — version/features
+# alignées sur hub-client (reqwest rustls, pas de native-tls) ; gzip et
+# multipart inutiles pour /api/chat.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Worker (worker.rs, Task 6) : `catch_unwind` sur les futures (isolation
+# panic par tick, pattern ged-am worker.rs) + trait Processor
+# dyn-compatible pour `Arc<dyn Processor>` (#[async_trait], même pattern
+# que les traits M2M/outbox du socle hub-client). Les deux crates sont
+# déjà dans Cargo.lock (déps transitives socle) — passage en direct.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+async-trait = "0.1"
+
+[dev-dependencies]
+# Harness des tests d'intégration — PORTÉ de ged-am (référence du parc,
+# ruling C2) : wiremock JWKS, fixtures RSA, oneshot tower, PostgreSQL réel
+# jetable. Le re-lock qui en résulte (retour de wiremock/tempfile etc.) est
+# attendu — cf. message de commit « portage du harness ».
+wiremock = "0.6"
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+base64 = "0.22"
+jsonwebtoken = "9"
+# NB : tempfile est passé en [dependencies] (tempdir RUNTIME de
+# l'extraction OCR, Task 4) — il reste disponible aux tests via le deps
+# normal.
 
 [profile.release]
 lto = "thin"

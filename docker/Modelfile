@@ -1,0 +1,10 @@
+# Modelfile doc-ia — import du GGUF baked dans l'image ollama (aucun réseau).
+# Qwen3-1.7B (Apache 2.0, ruling F-③) : chat template ChatML
+# (<|im_start|>/<|im_end|>) vérifié dans les métadonnées du GGUF via l'API
+# HF — les PARAMETER stop évitent que le modèle enchaîne un nouveau tour
+# au lieu de s'arrêter. Température basse (0.1) : classification
+# déterministe (l'API doc-ia la repasse aussi à chaque appel /api/chat).
+FROM /models/Qwen3-1.7B-Q4_K_M.gguf
+PARAMETER temperature 0.1
+PARAMETER stop "<|im_start|>"
+PARAMETER stop "<|im_end|>"
