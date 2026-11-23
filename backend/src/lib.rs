@@ -15,6 +15,7 @@ pub mod config;
 pub mod extraction;
 pub mod items;
 pub mod ollama;
+pub mod processor;
 pub mod prompt;
 pub mod state;
 pub mod types;

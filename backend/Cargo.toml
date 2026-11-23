@@ -11,7 +11,13 @@ description = "Service d'intelligence documentaire du parc POULIDOR : classifica
 [dependencies]
 hub-client = { path = "hub-client" }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
+# Extraction poppler/tesseract en subprocess (extraction.rs) : tokio
+# `process` ci-dessus + tempdir RUNTIME (pages rasterisées avant OCR) —
+# passe de [dev-dependencies] à [dependencies] avec la Task 4.
+# `fs` + `io-util` ajoutés avec la Task 7 (copie du fichier source vers le
+# TempDir du processeur + lecture magic bytes, async — pas de blocage du
+# runtime sur un copy disque).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "fs", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"

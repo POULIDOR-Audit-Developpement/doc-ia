@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::config::Config;
 use crate::types::{AnalysisResult, Profile};
 use crate::validation::sanitize_result;
 
@@ -74,6 +75,17 @@ impl OllamaClient {
             model,
             timeout,
         }
+    }
+
+    /// Constructeur depuis la config DOCIA — appelé UNE SEULE FOIS à la
+    /// construction du processeur [`crate::processor::TextV1`] (jamais par
+    /// appel d'analyse, ruling 4 du dispatch Lot D).
+    pub fn from_cfg(cfg: &Config) -> OllamaClient {
+        OllamaClient::new(
+            cfg.docia_ollama_url.clone(),
+            cfg.docia_model.clone(),
+            Duration::from_secs(cfg.docia_llm_timeout_secs),
+        )
     }
 
     /// POST `/api/chat` en JSON forcé ; retourne le `message.content`

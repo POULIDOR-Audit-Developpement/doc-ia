@@ -72,7 +72,7 @@ pub struct ProcessorOutput {
 
 /// Échec d'un processeur : `Skipped` = format non analysable (état final
 /// normal `skipped`), `Other` = incident traité comme une erreur retryable.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessorError {
     /// Raison stable posée en base, ex. `format_non_supporte`.
     Skipped(String),
