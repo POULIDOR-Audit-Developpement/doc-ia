@@ -25,7 +25,26 @@ sqlx = { version = "0.8", default-features = false, features = [
     "postgres",
     "chrono",
     "macros",
+    # JSONB (profile/result/warnings des analyses — bind/decode
+    # serde_json::Value, même spec que ged-am metadata).
+    "json",
 ] }
+
+[dev-dependencies]
+# Harness des tests d'intégration — PORTÉ de ged-am (référence du parc,
+# ruling C2) : wiremock JWKS, fixtures RSA, oneshot tower, PostgreSQL réel
+# jetable. Le re-lock qui en résulte (retour de wiremock/tempfile etc.) est
+# attendu — cf. message de commit « portage du harness ».
+wiremock = "0.6"
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+base64 = "0.22"
+jsonwebtoken = "9"
+# Cache JWKS + storage registry en tmpdir (convention G3 : zéro écriture
+# dans l'arbre source — dépo app au fil des tasks).
+tempfile = "3"
 
 [profile.release]
 lto = "thin"
