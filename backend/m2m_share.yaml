@@ -33,17 +33,21 @@ share:
   - path: /api/v1/analyses/{id}
     method: GET
     ia:
-      description: "Consulte le résultat d'une analyse : statut (pending|running|done|error|skipped), classification avec niveaux de confiance (auto-déclarés par le modèle, indicatifs), champs extraits typés, warnings (ex. categorie_hors_liste_rejetee, texte_insuffisant, format_non_supporte). 404 si l'identifiant est inconnu."
+      description: "Consulte le résultat d'une analyse : statut (pending|running|done|error|skipped), résultat complet niché sous \"result\" (texte extrait + classification avec niveaux de confiance auto-déclarés, champs extraits typés, warnings — ex. categorie_hors_liste_rejetee, texte_insuffisant, format_non_supporte), error si status \"error\". 404 si l'identifiant est inconnu."
       example: |
         GET /api/v1/analyses/{id}
         → 200 :
         {
           "id": "…", "status": "done", "processor": "text-v1",
-          "classification": [{"code": "contrat", "confidence": 0.87,
-                              "alternates": [{"code": "avenant", "confidence": 0.09}]}],
-          "fields": {"titre": {"value": "…", "confidence": 0.81},
-                     "date_debut": {"value": "2026-01-15", "confidence": 0.9}},
-          "warnings": [],
+          "result": {
+            "text": "CONTRAT DE TRAVAIL — …",
+            "classification": [{"code": "contrat", "confidence": 0.87,
+                                "alternates": [{"code": "avenant", "confidence": 0.09}]}],
+            "fields": {"titre": {"value": "…", "confidence": 0.81},
+                       "date_debut": {"value": "2026-01-15", "confidence": 0.9}},
+            "warnings": []
+          },
+          "error": null,
           "created_at": "…", "finished_at": "…"
         }
       name: "Consulter le résultat d'une analyse"
@@ -52,18 +56,18 @@ share:
   - path: /api/v1/models
     method: GET
     ia:
-      description: "Santé du modèle : modèle actif (config DOCIA_MODEL) et état de chargement Ollama (à froid, le premier appel charge le modèle — jusqu'à ~60-120 s sur CPU)."
+      description: "Santé du modèle : modèle actif (config DOCIA_MODEL, défaut docia-llm = Qwen3-1.7B, licence Apache 2.0), modèles installés Ollama et joignabilité du service (à froid, le premier appel charge le modèle — jusqu'à ~60-120 s sur CPU). Ollama injoignable → 200 avec ollama_ok:false (statut, jamais une erreur HTTP)."
       example: |
         GET /api/v1/models
         → 200 :
-        {"model": "lfm2.5-1.2b-thinking", "state": "loaded", "processor": "text-v1"}
+        {"active": "docia-llm", "installed": ["docia-llm:latest"], "ollama_ok": true}
       name: "État du modèle d'analyse"
       klass: "read"
 
   - path: /api/v1/analyses/{id}/reprocess
     method: POST
     ia:
-      description: "Ré-analyse un document déjà soumis (admin) : relance le pipeline sur le même profil et écrase le résultat précédent ; les suggestions déjà validées par l'utilisateur ne sont jamais écrasées automatiquement."
+      description: "Ré-analyse un document déjà soumis (admin) : reset du résultat (result=null, error=null, status=\"pending\") + nouveau job, 202 {\"id\": …, \"status\": \"pending\"}. v0.1 : le fichier source est purgé dès l'état terminal — un reprocess d'une analyse déjà terminale (done/skipped/error) converge donc \"fichier_source_introuvable\" ; pour ré-analyser un document clos, re-poster un nouveau POST /api/v1/analyses avec le fichier. Les validations côté app appelante restent chez l'appelante (doc-ia n'écrase que SON résultat)."
       example: |
         POST /api/v1/analyses/{id}/reprocess
         → 202 {"id": "…", "status": "pending"}

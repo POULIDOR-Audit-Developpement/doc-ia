@@ -1,1116 +1,214 @@
-# 📚 Documentation API - HUBapp Template
+# 📚 API doc-ia — contrat v0.1
 
-![Version](https://img.shields.io/badge/version-2.39.2-blue)
-Cette documentation décrit tous les endpoints de l'API REST du template HUBapp.
+![Version](https://img.shields.io/badge/version-0.1.0-blue)
+Service d'intelligence documentaire du parc POULIDOR : classification documentaire
+et suggestions de rangement, 100 % auto-hébergé. Licence applicative
+**AGPL-3.0-or-later** ; modèle d'analyse **Qwen3-1.7B** (Q4_K_M, unsloth) —
+licence **Apache 2.0**, poids importés au build de l'image Ollama (sha256
+vérifié, aucun téléchargement au démarrage).
 
-## 🔗 Accès à la documentation interactive
-
-L'API propose une documentation Swagger/OpenAPI interactive :
-
-- **Swagger UI** : `http://localhost:9045/api/docs`
-- **ReDoc** : `http://localhost:9045/api/redoc`
-- **OpenAPI JSON** : `http://localhost:9045/api/openapi.json`
+Référence de conception : `docs/superpowers/specs/2026-11-23-doc-ia-design.md` (§5).
+Partage M2M : `backend/m2m_share.yaml` (allowlist fermée — seuls les endpoints
+déclarés y figurent ; premier consommateur : ged-am).
 
 ---
 
-## 📋 Table des matières
+## 🔗 Sommaire
 
 1. [Authentification](#authentification)
-2. [Endpoints Publics](#endpoints-publics)
-3. [Endpoints Protégés](#endpoints-protégés)
-4. [Gestion des Rôles](#gestion-des-rôles)
-5. [Items (CRUD)](#items-crud)
-6. [Préférences Utilisateur](#préférences-utilisateur)
-7. [Découverte des Services](#découverte-des-services)
-8. [Machine-to-Machine (M2M)](#machine-to-machine-m2m)
-9. [Tests des Services](#tests-des-services)
-10. [Codes d'erreur](#codes-derreur)
+2. [Endpoints](#endpoints)
+3. [POST /api/v1/analyses](#post-apiv1analyses)
+4. [GET /api/v1/analyses/{id}](#get-apiv1analysesid)
+5. [GET /api/v1/models](#get-apiv1models)
+6. [POST /api/v1/analyses/{id}/reprocess](#post-apiv1analysesidreprocess)
+7. [GET /api/v1/admin/analyses (console)](#get-apiv1adminanalyses-console)
+8. [Warnings & sémantique du résultat](#warnings--sémantique-du-résultat)
+9. [Codes d'erreur](#codes-derreur)
+10. [Limites & quotas](#limites--quotas)
 
 ---
 
-## 🔐 Authentification
+## Authentification
 
-L'API utilise des **JWT tokens** validés par le Hub central.
+Deux portes d'entrée, gates socle hub-client (401/403 byte-exact) :
 
-### Header d'authentification
+| Public | Token | Routes |
+|---|---|---|
+| Apps du parc (M2M) | **service-account** du Hub (`Authorization: Bearer`, token `type: "service"` minté client-credentials) | `POST /api/v1/analyses`, `GET /api/v1/analyses/{id}`, `GET /api/v1/models`, `POST …/reprocess` |
+| Console doc-ia (humain) | **token utilisateur** Hub portant le **rôle app `admin`** sur `doc-ia` | `GET /api/v1/admin/analyses` (strict) **et** `models`/`reprocess` (composite : service OU rôle app ≥ admin — la console appelle ces derniers avec le token utilisateur) |
 
-```http
-Authorization: Bearer <token>
-```
+`GET /api/health` est public (socle). Un token utilisateur SANS rôle admin sur
+`/api/v1/admin/analyses` → 403 ; sans token → 401.
 
-### Types de tokens
+## Endpoints
 
-| Type | Description |
-|------|-------------|
-| `user` | Token utilisateur (obtenu via login Hub) |
-| `service` | Token service account (M2M) |
-
-### Hiérarchie des rôles
-
-```
-admin > manager > user > viewer
-```
-
-Chaque rôle hérite des permissions des rôles inférieurs.
+| Méthode | Chemin | Auth | Description |
+|---|---|---|---|
+| GET | `/api/health` | public | Sonde socle (`{"status":"healthy", …}`) |
+| POST | `/api/v1/analyses` | service | Soumet un document → 202 async |
+| GET | `/api/v1/analyses/{id}` | service | Consulte une analyse → 200/404 |
+| GET | `/api/v1/models` | service **ou** admin | Santé du modèle d'analyse |
+| POST | `/api/v1/analyses/{id}/reprocess` | service **ou** admin | Ré-analyse → 202 |
+| GET | `/api/v1/admin/analyses` | **admin** (route interne, hors M2M) | Liste des 100 dernières analyses |
 
 ---
 
-## 🌐 Endpoints Publics
+## POST /api/v1/analyses
 
-Ces endpoints sont accessibles **sans authentification**.
+Soumet UN document (multipart) à une analyse documentaire : classification parmi
+les catégories fournies par l'app appelante + extraction de champs. Le
+traitement est **asynchrone** (worker interne) : la réponse est immédiate, le
+résultat se consulte via `GET /api/v1/analyses/{id}`.
 
-### Health Check
-
-```http
-GET /api/health
 ```
+POST /api/v1/analyses
+Content-Type: multipart/form-data
 
-Vérifie que l'API est opérationnelle.
-
-**Réponse** `200 OK`
-```json
-{
-  "status": "healthy",
-  "app": "app-slug",
-  "timestamp": "2026-01-03T10:30:00.000000"
-}
-```
-
----
-
-### Configuration Publique
-
-```http
-GET /api/config
-```
-
-Retourne la configuration publique pour le frontend.
-
-**Réponse** `200 OK`
-```json
-{
-  "app_slug": "myapp",
-  "app_name": "Mon Application",
-  "hub_frontend_url": "http://hub.example.com:80",
-  "hub_api_url": "http://hub.example.com:8000",
-  "api_url": "http://localhost:9045"
-}
-```
-
----
-
-### Endpoint Public
-
-```http
-GET /api/public
-```
-
-Exemple d'endpoint accessible à tous.
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Cet endpoint est accessible à tous",
-  "authenticated": false
-}
-```
-
----
-
-## 🔒 Endpoints Protégés
-
-Ces endpoints nécessitent une **authentification valide**.
-
-### Endpoint Protégé
-
-```http
-GET /api/protected
-```
-
-Accessible à tout utilisateur authentifié.
-
-**Headers requis**
-```http
-Authorization: Bearer <token>
-```
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Bienvenue ! Vous êtes authentifié.",
-  "user": "username",
-  "app_role": "user",
-  "token_type": "user"
-}
-```
-
----
-
-### Informations Utilisateur
-
-```http
-GET /api/me
-```
-
-Retourne les informations de l'utilisateur connecté.
-
-**Réponse** `200 OK`
-```json
-{
-  "username": "john.doe",
-  "roles": ["hub_user", "myapp_user"],
-  "app_role": "user",
-  "is_service_account": false
-}
-```
-
----
-
-## 👥 Gestion des Rôles
-
-Endpoints accessibles selon le niveau de rôle.
-
-### Viewer+ (lecture seule)
-
-```http
-GET /api/viewer-only
-```
-
-**Rôles autorisés** : `viewer`, `user`, `manager`, `admin`
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Accès viewer accordé",
-  "user": "username",
-  "role": "viewer",
-  "level": "viewer (lecture seule)"
-}
-```
-
----
-
-### User+ (lecture/écriture)
-
-```http
-GET /api/user-only
-```
-
-**Rôles autorisés** : `user`, `manager`, `admin`
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Accès user accordé",
-  "user": "username",
-  "role": "user",
-  "level": "user (lecture/écriture)"
-}
-```
-
----
-
-### Manager+ (gestion)
-
-```http
-GET /api/manager-only
-```
-
-**Rôles autorisés** : `manager`, `admin`
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Accès manager accordé",
-  "user": "username",
-  "role": "manager",
-  "level": "manager (gestion)"
-}
-```
-
----
-
-### Admin Only
-
-```http
-GET /api/admin-only
-```
-
-**Rôles autorisés** : `admin` uniquement
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Accès admin accordé",
-  "user": "username",
-  "role": "admin",
-  "level": "admin (tous droits)"
-}
-```
-
----
-
-### Service Account Only
-
-```http
-GET /api/service-only
-```
-
-**Réservé aux** : Service Accounts (M2M)
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Accès service account accordé",
-  "service": "service-name",
-  "token_type": "service"
-}
-```
-
----
-
-## 📦 Items (CRUD)
-
-Gestion des items avec base de données.
-
-### Lister les Items
-
-```http
-GET /api/items
-```
-
-**Paramètres de requête**
-
-| Paramètre | Type | Défaut | Description |
-|-----------|------|--------|-------------|
-| `page` | int | 1 | Numéro de page |
-| `per_page` | int | 20 | Items par page (1-100) |
-
-**Comportement selon l'authentification**
-- **Sans auth** : Items publics uniquement
-- **Authentifié** : Items publics + ses propres items
-- **Admin** : Tous les items
-
-**Réponse** `200 OK`
-```json
-{
-  "items": [
+  file     binaire (PDF natif, PDF scanné, image ; ≤ DOCIA_MAX_FILE_BYTES, défaut 50 Mo)
+  profile  JSON string :
     {
-      "id": 1,
-      "title": "Mon Item",
-      "description": "Description...",
-      "is_public": true,
-      "owner": "john.doe",
-      "created_at": "2026-01-03T10:00:00",
-      "updated_at": "2026-01-03T10:00:00"
+      "categories": [{"code": "contrat", "label": "Contrat", "description": "…"}, …],
+      "fields":     [{"name": "titre", "type": "text"}, {"name": "date_debut", "type": "date"}, …],
+      "locale":     "fra"
     }
-  ],
-  "total": 50,
-  "page": 1,
-  "per_page": 20,
-  "pages": 3
-}
 ```
 
----
+**Réponses**
 
-### Créer un Item
+| Code | Corps | Quand |
+|---|---|---|
+| 202 | `{"id": "<uuid>", "status": "pending"}` | Analyse créée + job en file |
+| 401 | `{"detail": "…"} (+ WWW-Authenticate: Bearer)` | Token absent/invalide/expiré |
+| 403 | `{"detail": "Accès réservé aux service accounts"}` | Token utilisateur (non M2M) |
+| 413 | `{"error": "Fichier trop volumineux : <nom> (x,y Mo, maximum 50 Mo)"}` | Dépassement `DOCIA_MAX_FILE_BYTES` (flux interrompu, rien de persisté) |
+| 422 | `{"error": "…"}` (`Champ 'file' requis`, `Champ 'profile' requis`, profil illisible ou invalide) | Requête malformée — AUCUNE écriture en base |
 
-```http
-POST /api/items
-```
+Règles de validation du profil : ≥ 1 catégorie, codes uniques, types de champs
+`text|date`, locale supportée (défaut `fra`).
 
-**Rôle minimum** : `user`
+## GET /api/v1/analyses/{id}
 
-**Corps de la requête**
 ```json
+GET /api/v1/analyses/{id}
+→ 200 :
 {
-  "title": "Nouvel Item",
-  "description": "Description optionnelle",
-  "is_public": false
-}
-```
-
-| Champ | Type | Requis | Description |
-|-------|------|--------|-------------|
-| `title` | string | ✅ | Titre (1-255 caractères) |
-| `description` | string | ❌ | Description |
-| `is_public` | bool | ❌ | Visible par tous (défaut: false) |
-
-**Réponse** `201 Created`
-```json
-{
-  "id": 42,
-  "title": "Nouvel Item",
-  "description": "Description optionnelle",
-  "is_public": false,
-  "owner": "john.doe",
-  "created_at": "2026-01-03T10:30:00",
-  "updated_at": "2026-01-03T10:30:00"
-}
-```
-
----
-
-### Récupérer un Item
-
-```http
-GET /api/items/{item_id}
-```
-
-**Paramètres**
-
-| Paramètre | Type | Description |
-|-----------|------|-------------|
-| `item_id` | int | ID de l'item |
-
-**Réponse** `200 OK`
-```json
-{
-  "id": 1,
-  "title": "Mon Item",
-  "description": "Description...",
-  "is_public": true,
-  "owner": "john.doe",
-  "created_at": "2026-01-03T10:00:00",
-  "updated_at": "2026-01-03T10:00:00"
-}
-```
-
-**Erreurs possibles**
-- `404` : Item non trouvé
-- `401` : Authentification requise (item privé)
-- `403` : Accès non autorisé
-
----
-
-### Modifier un Item
-
-```http
-PUT /api/items/{item_id}
-```
-
-**Rôle minimum** : `user` (propriétaire ou admin)
-
-**Corps de la requête** (tous les champs optionnels)
-```json
-{
-  "title": "Nouveau titre",
-  "description": "Nouvelle description",
-  "is_public": true
-}
-```
-
-**Réponse** `200 OK` : Item mis à jour
-
-**Erreurs possibles**
-- `404` : Item non trouvé
-- `403` : Seul le propriétaire peut modifier
-
----
-
-### Supprimer un Item
-
-```http
-DELETE /api/items/{item_id}
-```
-
-**Rôle minimum** : `user` (propriétaire ou admin)
-
-**Réponse** `200 OK`
-```json
-{
-  "message": "Item supprimé",
-  "detail": "Item #42 supprimé avec succès"
-}
-```
-
-**Erreurs possibles**
-- `404` : Item non trouvé
-- `403` : Seul le propriétaire peut supprimer
-
----
-
-## ⚙️ Préférences Utilisateur
-
-Gestion des préférences personnelles.
-
-### Récupérer les Préférences
-
-```http
-GET /api/preferences
-```
-
-**Authentification** : Requise
-
-**Réponse** `200 OK`
-```json
-{
-  "username": "john.doe",
-  "theme": "system",
-  "language": "fr",
-  "items_per_page": 20,
-  "email_notifications": true,
-  "created_at": "2026-01-03T10:00:00",
-  "updated_at": "2026-01-03T10:00:00"
-}
-```
-
-> **Note** : Si les préférences n'existent pas, elles sont créées avec les valeurs par défaut.
-
----
-
-### Modifier les Préférences
-
-```http
-PUT /api/preferences
-```
-
-**Authentification** : Requise
-
-**Corps de la requête** (tous les champs optionnels)
-```json
-{
-  "theme": "dark",
-  "language": "en",
-  "items_per_page": 50,
-  "email_notifications": false
-}
-```
-
-| Champ | Type | Valeurs | Défaut |
-|-------|------|---------|--------|
-| `theme` | string | `light`, `dark`, `system` | `system` |
-| `language` | string | Code langue (2-5 car.) | `fr` |
-| `items_per_page` | int | 5-100 | 20 |
-| `email_notifications` | bool | true/false | true |
-
-**Réponse** `200 OK` : Préférences mises à jour
-
----
-
-## 🔍 Découverte des Services
-
-Endpoints pour découvrir les services partagés dans l'écosystème Hub.
-
-### Découverte des Services (utilisateur)
-
-```http
-GET /api/apps/discover
-```
-
-**Authentification** : Requise (tout utilisateur authentifié)
-
-Découvre les services partagés (IS_SHARED=true) disponibles via le Hub.
-Cet endpoint permet aux utilisateurs authentifiés de voir les services
-disponibles dans l'écosystème, utile pour construire des intégrations
-ou afficher les services disponibles dans le frontend.
-
-Les résultats sont mis en cache pendant 60 secondes.
-
-**Paramètres de requête**
-
-| Paramètre | Type | Défaut | Description |
-|-----------|------|--------|-------------|
-| `force_refresh` | boolean | false | Force le rafraîchissement du cache |
-
-**Réponse** `200 OK`
-```json
-{
-  "count": 2,
-  "services": [
-    {
-      "slug": "inventaire-app",
-      "name": "Application Inventaire",
-      "description": "Gestion de l'inventaire",
-      "api_url": "http://192.168.1.100:9045",
-      "frontend_url": "http://192.168.1.100:7676",
-      "version": "1.2.0",
-      "status": "online",
-      "is_healthy": true
-    },
-    {
-      "slug": "commandes-app",
-      "name": "Application Commandes",
-      "description": "Gestion des commandes",
-      "api_url": "http://192.168.1.101:9045",
-      "frontend_url": "http://192.168.1.101:7676",
-      "version": "2.0.1",
-      "status": "online",
-      "is_healthy": true
-    }
-  ],
-  "cached_at": "2026-01-05T14:30:00.000000"
-}
-```
-
-**Erreurs possibles**
-
-| Code | Description |
-|------|-------------|
-| `401` | Token invalide ou absent |
-| `503` | Hub non accessible |
-
----
-
-### Health Check Détaillé
-
-```http
-GET /api/health/detailed
-```
-
-**Authentification** : Non requise
-
-Retourne des informations détaillées sur l'état de l'application,
-incluant la connexion au Hub et les services découverts.
-
-**Réponse** `200 OK`
-```json
-{
-  "status": "healthy",
-  "app": {
-    "slug": "myapp",
-    "name": "Mon Application",
-    "version": "1.6.0"
+  "id": "…",
+  "status": "pending|running|done|error|skipped",
+  "processor": "text-v1",
+  "result": {
+    "text": "CONTRAT DE TRAVAIL — …",
+    "classification": [{"code": "contrat", "confidence": 0.87,
+                        "alternates": [{"code": "avenant", "confidence": 0.09}]}],
+    "fields": {"titre": {"value": "…", "confidence": 0.81},
+               "date_debut": {"value": "2026-01-15", "confidence": 0.9}},
+    "warnings": []
   },
-  "timestamp": "2026-01-05T14:30:00.000000",
-  "uptime_seconds": 3600.5,
-  "hub": {
-    "connected": true,
-    "can_authenticate": true,
-    "api_url": "http://192.168.1.1:8000"
-  },
-  "services": {
-    "discovered_count": 2,
-    "cache_age_seconds": 45.2,
-    "services": [
-      {"slug": "inventaire-app", "status": "online", "is_healthy": true},
-      {"slug": "commandes-app", "status": "online", "is_healthy": true}
-    ]
-  },
-  "config": {
-    "is_shared": false,
-    "debug": false
-  }
+  "error": null,
+  "created_at": "2026-11-23T14:32:00.000000+00:00",
+  "finished_at": "2026-11-23T14:33:25.000000+00:00"
 }
 ```
+
+- `result` est `null` tant que l'analyse n'est pas terminale (`pending`,
+  `running`) — le résultat COMPLET est niché sous `"result"` (texte extrait +
+  propositions fusionnés).
+- `error` porte un message lisible quand `status = "error"` (ex.
+  `fichier_source_introuvable` — cf. cycle de vie du fichier source).
+- `finished_at` est `null` avant l'état terminal ; horodatages RFC 3339.
+- 404 `{"error": "Analyse introuvable"}` si l'identifiant est inconnu.
+
+## GET /api/v1/models
+
+Santé du modèle. Jamais une erreur HTTP pour un Ollama injoignable : la sonde
+répond un STATUT (`ollama_ok:false`) — une sonde qui casse l'endpoint serait
+contre-productive.
+
+```json
+GET /api/v1/models
+→ 200 :
+{"active": "docia-llm", "installed": ["docia-llm"], "ollama_ok": true}
+```
+
+- `active` : modèle servi par la config (`DOCIA_MODEL`, défaut `docia-llm` =
+  Qwen3-1.7B Q4_K_M — **Apache 2.0**).
+- `installed` : modèles visibles dans Ollama (`/api/tags`) ; `[]` si Ollama est
+  injoignable (alors `ollama_ok:false`).
+
+## POST /api/v1/analyses/{id}/reprocess
+
+Ré-analyse un document déjà soumis — **acte admin explicite** (spec §10) :
+reset `result=null`, `error=null`, `warnings=[]`, `status="pending"` +
+NOUVEAU job, atomiques (jamais d'analyse `pending` sans job frais).
+
+| Code | Corps | Quand |
+|---|---|---|
+| 202 | `{"id": "<uuid>", "status": "pending"}` | Reset + nouveau job créés |
+| 404 | `{"error": "Analyse introuvable"}` | Identifiant inconnu |
+
+⚠️ v0.1 : le fichier source est **purgé dès l'état terminal** — un reprocess
+d'une analyse déjà terminale (`done`/`skipped`/`error`) converge donc vers
+`status:"error"`, `error:"fichier_source_introuvable"`. Le reprocess est
+pertinent pour une analyse non terminale (retry après un `running` bloqué) ;
+pour ré-analyser un document clos, re-poster un nouveau `POST /api/v1/analyses`
+avec le fichier.
+
+## GET /api/v1/admin/analyses (console)
+
+Liste des **100 dernières** analyses pour la console frontend — route INTERNE
+(hors contrat M2M, absente de `m2m_share.yaml`) : rôle app `admin` STRICT.
+
+```
+GET /api/v1/admin/analyses?status=done
+→ 200 :
+[
+  {"id": "…", "status": "done", "processor": "text-v1",
+   "created_at": "2026-11-23T14:32:00.000000+00:00",
+   "finished_at": "2026-11-23T14:33:25.000000+00:00"}
+]
+```
+
+- Ordre `created_at DESC`, plafond 100 lignes (v0.1 — pas de pagination).
+- `?status=` optionnel (`pending|running|done|error|skipped`) : une valeur
+  inconnue matche strictement aucune ligne (liste vide, pas d'erreur).
+- Shape minimal volontaire : le détail complet d'une analyse reste l'affaire
+  de `GET /api/v1/analyses/{id}` (M2M).
+- 403 `{"detail": "Rôle insuffisant. Requis: admin, Actuel: <rôle>"}` sans
+  rôle admin ; 401 sans token.
 
 ---
 
-## 🤖 Machine-to-Machine (M2M)
-
-Endpoints pour la communication inter-services.
-
-### Statut M2M
-
-```http
-GET /api/m2m/status
-```
-
-**Authentification** : Non requise
-
-**Réponse** `200 OK`
-```json
-{
-  "registered": true,
-  "client_id": "myapp-client-id",
-  "can_get_token": true,
-  "token_preview": "eyJhbGciOiJSUzI1NiJ9.EXEMPLE.PAYLOAD.EXEMPLE.SIGNATURE",
-  "error": null
-}
-```
-
----
-
-### Test d'Appel M2M
-
-```http
-POST /api/m2m/test-call
-```
-
-**Rôle requis** : `admin`
-
-**Paramètres de requête**
-
-| Paramètre | Type | Description |
-|-----------|------|-------------|
-| `target_url` | string | URL à appeler avec le token M2M |
-
-**Réponse** `200 OK`
-```json
-{
-  "success": true,
-  "status_code": 200,
-  "response": { ... }
-}
-```
-
----
-
-### Découverte des Services Partagés
-
-```http
-GET /api/m2m/discover
-```
-
-**Rôle requis** : `admin`
-
-Découvre dynamiquement tous les services partagés (IS_SHARED=true) via le Hub.
-Utilise l'endpoint `GET /api/apps/discover` du Hub qui retourne les services avec leur `api_url`.
-
-Les résultats sont mis en cache pendant 60 secondes pour optimiser les performances.
-
-**Paramètres de requête**
-
-| Paramètre | Type | Défaut | Description |
-|-----------|------|--------|-------------|
-| `force_refresh` | boolean | false | Force le rafraîchissement du cache |
-
-**Réponse** `200 OK`
-```json
-{
-  "count": 2,
-  "services": [
-    {
-      "slug": "inventaire-app",
-      "name": "Application Inventaire",
-      "description": "Gestion de l'inventaire",
-      "ip": "192.168.1.100",
-      "api_url": "http://192.168.1.100:9045",
-      "api_port": 9045,
-      "frontend_url": "http://192.168.1.100:7676",
-      "frontend_port": 7676,
-      "version": "1.2.0",
-      "registered_at": "2026-01-01T10:00:00",
-      "last_seen": "2026-01-05T14:25:00",
-      "status": "online",
-      "is_healthy": true,
-      "is_shared": true
-    },
-    {
-      "slug": "commandes-app",
-      "name": "Application Commandes",
-      "description": "Gestion des commandes",
-      "ip": "192.168.1.101",
-      "api_url": "http://192.168.1.101:9045",
-      "api_port": 9045,
-      "frontend_url": "http://192.168.1.101:7676",
-      "frontend_port": 7676,
-      "version": "2.0.1",
-      "registered_at": "2026-01-02T08:30:00",
-      "last_seen": "2026-01-05T14:28:00",
-      "status": "online",
-      "is_healthy": true,
-      "is_shared": true
-    }
-  ],
-  "cached_at": "2026-01-05T14:30:00.000000"
-}
-```
-
-**Erreurs possibles**
-
-| Code | Description |
-|------|-------------|
-| `401` | Token invalide |
-| `403` | Rôle admin requis |
-| `503` | Hub non accessible |
-
----
-
-### Appel d'un Service Découvert
-
-```http
-POST /api/m2m/call/{service_slug}
-```
-
-**Rôle requis** : `admin`
-
-Appelle un service découvert via le système M2M. L'api_url est récupérée dynamiquement 
-via la découverte de services, et le header `X-Slug` est automatiquement ajouté pour 
-identifier le service cible.
-
-**Paramètres de chemin**
-
-| Paramètre | Type | Description |
-|-----------|------|-------------|
-| `service_slug` | string | Identifiant unique du service cible |
-
-**Paramètres de requête**
-
-| Paramètre | Type | Défaut | Description |
-|-----------|------|--------|-------------|
-| `endpoint` | string | *requis* | Endpoint à appeler sur le service (ex: `/api/items`) |
-| `method` | string | "GET" | Méthode HTTP (GET, POST, PUT, DELETE) |
-
-**Réponse** `200 OK`
-```json
-{
-  "success": true,
-  "service": {
-    "slug": "inventaire-app",
-    "api_url": "http://192.168.1.100:9045"
-  },
-  "endpoint": "/api/items",
-  "method": "GET",
-  "response": {
-    "items": [...],
-    "total": 42
-  }
-}
-```
-
-**Erreurs possibles**
-
-| Code | Description |
-|------|-------------|
-| `401` | Token invalide |
-| `403` | Rôle admin requis |
-| `404` | Service non trouvé parmi les services partagés |
-| `502` | Erreur lors de l'appel au service distant |
-
-**Exemple avec cURL**
-
-```bash
-# Découvrir les services disponibles
-curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:9045/api/m2m/discover"
-
-# Appeler /api/items sur le service inventaire-app
-curl -X POST -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:9045/api/m2m/call/inventaire-app?endpoint=/api/items&method=GET"
-```
-
----
-
-### Catalogue M2M (auto-introspection)
-
-```http
-GET /api/m2m/catalog
-```
-
-**Authentification** : Service Account (M2M) — `require_service_account()`
-
-Retourne le catalogue complet des endpoints de cette application : paths, méthodes,
-schémas de requête/réponse (résolus, sans `$ref`) et **niveau d'auth** de chaque
-endpoint (`public`/`viewer`/`user`/`manager`/`service`/`admin`). Destiné à être
-consommé par le Hub pour produire l'export global du parc.
-
-**Réponse** `200 OK` (extrait) :
-```json
-{
-  "slug": "mon-app",
-  "name": "Mon Application",
-  "introspection_source": "m2m-catalog",
-  "endpoints": [
-    {
-      "path": "/api/m2m/sync",
-      "method": "POST",
-      "auth_level": "service",
-      "request_body": {"required": true, "schema": {"type": "object", "...": "..."}},
-      "responses": {"200": {"description": "ok"}}
-    }
-  ]
-}
-```
-
-### Export global du catalogue (côté Hub)
-
-```http
-GET /api/apps/m2m-catalog/export
-```
-
-**Rôle requis** : `admin` (sur le Hub)
-
-Agrège le catalogue M2M de toutes les apps partagées (`is_shared_service=true`) en un
-**fichier JSON téléchargeable** (`m2m-catalog-YYYYMMDD.json`). Pour chaque app :
-- essaie `GET <api_url>/api/m2m/catalog` (tagging fiable) ;
-- sinon fallback `GET <api_url>/api/openapi.json` + heuristique (tagging approximatif).
-
-Ce fichier est un **blueprint sans secret** : il sert à générer des fausses données
-réalistes côté dev via une IA. Voir le design spec
-`docs/superpowers/specs/2026-07-10-m2m-catalog-export-design.md`.
-
----
-
-## 🧪 Tests des Services
-
-Endpoints pour tester l'ensemble des services de l'application par rapport au Hub.
-
-### Test complet de tous les services
-
-```http
-GET /api/tests/services
-```
-
-**Authentification requise** : Oui (tout utilisateur authentifié)
-
-Exécute tous les tests et retourne un rapport détaillé :
-- Connexion Hub
-- Récupération X-Slug (role + user)
-- Service M2M
-- Flux SSE
-- Système de backup
-
-**Réponse** :
-```json
-{
-  "timestamp": "2025-01-08T10:30:00.000000",
-  "app_slug": "mon-app",
-  "app_version": "1.0.0",
-  "overall_success": true,
-  "total_duration_ms": 1234.56,
-  "tests": [
-    {
-      "name": "Hub Connection",
-      "success": true,
-      "duration_ms": 45.2,
-      "message": "Connexion au Hub opérationnelle",
-      "details": {
-        "hub_url": "http://hub:9000",
-        "hub_accessible": true,
-        "app_registered": true,
-        "credentials_valid": true
-      }
-    },
-    {
-      "name": "X-Slug Recovery",
-      "success": true,
-      "duration_ms": 1.2,
-      "message": "Récupération X-Slug (role + user) fonctionnelle",
-      "details": {
-        "username": "john.doe",
-        "app_slug": "mon-app",
-        "app_role": "admin",
-        "role_level": 4
-      }
-    }
-    // ... autres tests
-  ],
-  "summary": {
-    "total_tests": 5,
-    "passed": 5,
-    "failed": 0,
-    "success_rate": "100.0%"
-  }
-}
-```
-
-### Tests individuels
-
-#### Test de connexion au Hub
-
-```http
-GET /api/tests/hub-connection
-```
-
-Vérifie :
-- Le Hub est accessible
-- L'application est enregistrée
-- Les credentials M2M sont valides
-
-#### Test de récupération X-Slug
-
-```http
-GET /api/tests/slug-recovery
-```
-
-Vérifie :
-- Le token contient l'identifiant utilisateur
-- Le rôle pour cette application est défini
-- Les informations globales sont présentes
-
-#### Test du service M2M
-
-```http
-GET /api/tests/m2m
-```
-
-Vérifie :
-- L'obtention d'un token M2M
-- La découverte de services partagés
-- La configuration des credentials
-
-#### Test du flux SSE
-
-```http
-GET /api/tests/sse
-```
-
-Vérifie :
-- L'endpoint SSE du Hub est accessible
-- Le Content-Type est correct (`text/event-stream`)
-
-#### Test du système de backup
-
-```http
-GET /api/tests/backup
-```
-
-Vérifie :
-- L'application est enregistrée auprès du Hub
-- L'endpoint backup du Hub est disponible
-- Des données locales sont présentes
-
-#### Envoi d'un message de test Hub
-
-```http
-POST /api/tests/messages/send
-```
-
-**Authentification requise** : Oui (admin uniquement)
-
-Permet de valider l'integration Hub Messages avec le compte M2M de l'application.
-
-Comportement :
-- si `target_usernames` est vide ou absent, le message est envoye a l'utilisateur courant ;
-- la route appelle `hub_client.send_user_message(...)` ;
-- en cas d'erreur du Hub, la route retourne `502`.
-
-**Exemple de payload** :
-```json
-{
-  "target_usernames": ["alice", "bob"],
-  "title": "Validation requise",
-  "body": "Le dossier 1842 attend votre validation.",
-  "priority": "warning",
-  "action_url": "https://mon-app.exemple.fr/dossiers/1842",
-  "action_label": "Ouvrir",
-  "expires_at": "2026-04-30T18:00:00Z"
-}
-```
-
-**Exemple de réponse** :
-```json
-{
-  "message": "Message de test envoye avec succes",
-  "sent_by": "admin",
-  "target_usernames": ["alice", "bob"],
-  "title": "Validation requise",
-  "priority": "warning",
-  "hub_response": {
-    "status": "sent",
-    "queued": 2
-  }
-}
-```
-
-### Démonstration SSE
-
-```http
-GET /api/tests/sse/demo
-```
-
-Retourne un flux SSE de démonstration avec des événements de test.
-Utile pour vérifier la configuration SSE du client et du proxy.
-
-**Headers de réponse** :
-```http
-Content-Type: text/event-stream
-Cache-Control: no-cache
-Connection: keep-alive
-X-Accel-Buffering: no
-```
-
-**Exemple d'événements** :
-```
-data: {"type": "test_start", "message": "Démarrage des tests SSE"}
-
-data: {"type": "test_progress", "message": "Test en cours...", "progress": 33}
-
-data: {"type": "test_complete", "message": "Tests SSE terminés avec succès"}
-
-data: {"type": "stream_end"}
-```
-
----
-
-## ❌ Codes d'Erreur
-
-| Code | Signification |
-|------|---------------|
-| `400` | Bad Request - Données invalides |
-| `401` | Unauthorized - Token manquant ou invalide |
-| `403` | Forbidden - Permissions insuffisantes |
-| `404` | Not Found - Ressource introuvable |
-| `422` | Unprocessable Entity - Validation échouée |
-| `500` | Internal Server Error - Erreur serveur |
-
-### Format des erreurs
-
-```json
-{
-  "detail": "Description de l'erreur"
-}
-```
-
-Pour les erreurs de validation (422) :
-```json
-{
-  "detail": [
-    {
-      "loc": ["body", "title"],
-      "msg": "field required",
-      "type": "value_error.missing"
-    }
-  ]
-}
-```
-
----
-
-## 📝 Exemples avec cURL
-
-### Authentification
-
-```bash
-# Obtenir la config (sans auth)
-curl http://localhost:9045/api/config
-
-# Accéder à un endpoint protégé
-curl -H "Authorization: Bearer $TOKEN" http://localhost:9045/api/me
-```
-
-### CRUD Items
-
-```bash
-# Lister les items (page 2, 10 par page)
-curl "http://localhost:9045/api/items?page=2&per_page=10"
-
-# Créer un item
-curl -X POST http://localhost:9045/api/items \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Mon Item", "description": "Test", "is_public": true}'
-
-# Modifier un item
-curl -X PUT http://localhost:9045/api/items/42 \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Nouveau titre"}'
-
-# Supprimer un item
-curl -X DELETE http://localhost:9045/api/items/42 \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-### Préférences
-
-```bash
-# Récupérer les préférences
-curl -H "Authorization: Bearer $TOKEN" http://localhost:9045/api/preferences
-
-# Modifier les préférences
-curl -X PUT http://localhost:9045/api/preferences \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"theme": "dark", "items_per_page": 50}'
-```
-
----
-
-## 🔗 Ressources
-
-- [FastAPI Documentation](https://fastapi.tiangolo.com/)
-- [OpenAPI Specification](https://swagger.io/specification/)
-- [JWT.io](https://jwt.io/) - Debugger de tokens JWT
+## Warnings & sémantique du résultat
+
+- `confidence` est **auto-déclarée par le modèle** (indicative, non calibrée).
+  Affichage conseillé en 3 niveaux : bas < 0.5, moyen 0.5–0.8, haut > 0.8.
+- **Garde anti-hallucination** : toute catégorie hors de la liste du profil est
+  **rejetée** (retirée du résultat + warning `categorie_hors_liste_rejetee`) ;
+  les champs non demandés sont ignorés ; les dates respectent `YYYY-MM-DD`.
+- `status:"skipped"` = format non analysable (Office, archives, vidéos) avec
+  warning `format_non_supporte` — séparation des rôles avec Gotenberg.
+- `status:"done"` + warning `texte_insuffisant` = document illisible (texte <
+  `DOCIA_MIN_TEXT_CHARS`, défaut 200) : classification et champs **vides**,
+  jamais d'invention.
+- `alternates` : suggestions secondaires avec leur propre `confidence`.
+
+## Codes d'erreur
+
+Deux shapes, parité socle :
+
+| Shape | Émetteur | Exemples |
+|---|---|---|
+| `{"detail": "…"}` (+ `WWW-Authenticate: Bearer` sur 401) | auth socle hub-client | 401 `Token d'authentification requis` / `Token expiré` ; 403 `Accès réservé aux service accounts` / `Rôle insuffisant. Requis: admin, Actuel: user` |
+| `{"error": "…"}` | métier doc-ia | 404 `Analyse introuvable` ; 413 fichier trop volumineux ; 422 champs/profile invalides ; 500 `Opération impossible : …` |
+
+## Limites & quotas
+
+| Limite | Config | Défaut |
+|---|---|---|
+| Taille max du fichier soumis | `DOCIA_MAX_FILE_BYTES` | 52 428 800 (50 Mo) → 413 |
+| Texte extrait envoyé au LLM / stocké | `DOCIA_TEXT_MAX_BYTES` | 2 097 152 (2 Mo) |
+| Garde de lisibilité | `DOCIA_MIN_TEXT_CHARS` | 200 |
+| Analyses simultanées | `DOCIA_MAX_CONCURRENT_ANALYSES` | 1 (CPU) |
+| Timeouts | extraction | 30 s/page ; LLM généreux (chargement du modèle à froid ~60-120 s CPU) |
+
+**Quotas (v1.0, à venir)** : rate limit par app appelante (ex. 60 analyses/h,
+configurable) — non implémenté en v0.1.
