@@ -94,6 +94,17 @@ services:
       - SSL_DIR=/app/ssl
       # Métier doc-ia — lu au boot via hub_client.config (Config extra).
       - ITEMS_MAX_NAME_LENGTH=${ITEMS_MAX_NAME_LENGTH:-120}
+      # Réglages métier doc-ia — défauts EXACTS de backend/src/config.rs
+      # (cf. .env.example « Réglages métier doc-ia »). SANS ce pass-through,
+      # une valeur posée dans le .env n'atteint jamais le conteneur.
+      - DOCIA_MAX_FILE_BYTES=${DOCIA_MAX_FILE_BYTES:-52428800}
+      - DOCIA_MIN_TEXT_CHARS=${DOCIA_MIN_TEXT_CHARS:-200}
+      - DOCIA_TEXT_MAX_BYTES=${DOCIA_TEXT_MAX_BYTES:-2097152}
+      - DOCIA_TEXT_PAGE_TIMEOUT_SECS=${DOCIA_TEXT_PAGE_TIMEOUT_SECS:-30}
+      - DOCIA_LLM_TIMEOUT_SECS=${DOCIA_LLM_TIMEOUT_SECS:-180}
+      - DOCIA_RESULT_RETENTION_DAYS=${DOCIA_RESULT_RETENTION_DAYS:-90}
+      - DOCIA_MAX_CONCURRENT_ANALYSES=${DOCIA_MAX_CONCURRENT_ANALYSES:-1}
+      - DOCIA_PROCESSOR=${DOCIA_PROCESSOR:-text-v1}
       # LLM doc-ia — service ollama interne (réseau compose, AUCUN port
       # publié) ; modèle baked dans l'image ollama (docia-llm).
       - DOCIA_OLLAMA_URL=http://ollama:11434
@@ -168,7 +179,7 @@ services:
     deploy:
       resources:
         limits:
-          # 6g : LFM2.5-1.2B Q4_K_M sur CPU (v0.1 sans GPU ; overlay
+          # 6g : Qwen3-1.7B Q4_K_M sur CPU (v0.1 sans GPU ; overlay
           # docker-compose.gpu.yml en v1.1).
           memory: 6g
     logging:
