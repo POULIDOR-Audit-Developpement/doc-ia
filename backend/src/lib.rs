@@ -14,5 +14,7 @@
 pub mod config;
 pub mod extraction;
 pub mod items;
+pub mod ollama;
+pub mod prompt;
 pub mod types;
 pub mod validation;

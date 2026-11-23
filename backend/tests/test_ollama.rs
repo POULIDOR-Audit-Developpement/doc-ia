@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Client Ollama + structuration LLM (Task 5, plan 2026-11-23-doc-ia-v0.1)
+//! — Ollama mocké par wiremock (jamais de service réel en test) :
+//! - `chat_json` : POST /api/chat en JSON FORCÉ (`format: "json"`,
+//!   `stream: false`, température 0.1), timeout `DOCIA_LLM_TIMEOUT_SECS`,
+//!   réponse 2xx illisible / hors 2xx / timeout → `OllamaError` ;
+//! - `build_prompt` : rôle documentaire + liste FERMÉE des catégories du
+//!   profil + schéma des champs + consigne d'abstention ; texte entre
+//!   balises en JSON (échappé) ;
+//! - `parse_llm_json` : la sortie du LLM est INDOUVIÉE — un JSON non
+//!   conforme ne casse rien (`unwrap_or_default`) et tout passe dans la
+//!   garde `sanitize_result` (Task 2) : `facture` hors liste est rejetée
+//!   + warning, date non ISO invalidée + warning.
+
+use std::time::Duration;
+
+use serde_json::json;
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use doc_ia::config::Config;
+use doc_ia::ollama::{parse_llm_json, OllamaClient, OllamaError};
+use doc_ia::prompt::build_prompt;
+use doc_ia::types::{CategorySpec, FieldSpec, FieldType, Profile};
+
+/// Profil de test (brief) : 1 catégorie + 2 champs (titre:text,
+/// date_debut:date).
+fn profil() -> Profile {
+    Profile {
+        categories: vec![CategorySpec {
+            code: "contrat".into(),
+            label: "Contrat".into(),
+            description: Some("Contrat de travail".into()),
+        }],
+        fields: vec![
+            FieldSpec {
+                name: "titre".into(),
+                ftype: FieldType::Text,
+                description: Some("Titre du document".into()),
+            },
+            FieldSpec {
+                name: "date_debut".into(),
+                ftype: FieldType::Date,
+                description: None,
+            },
+        ],
+        locale: Some("fra".into()),
+    }
+}
+
+/// Texte documentaire de référence.
+const TEXTE: &str = "CONTRAT DE TRAVAIL\nArticle 1 - Poste : ingenieur developpement.";
+
+/// Contenu EXACT du stub (brief) : la sortie LLM contient une catégorie
+/// hors liste (`facture`) et une date non ISO (`15/01/2026`) — la garde
+/// doit les filtrer.
+const CONTENU_LLM: &str = r#"{"classification":[{"code":"contrat","confidence":0.9,"alternates":[]},{"code":"facture","confidence":0.05,"alternates":[]}],"fields":{"titre":{"value":"Contrat X","confidence":0.8},"date_debut":{"value":"15/01/2026","confidence":0.7}}}"#;
+
+fn client(url: &str, timeout: Duration) -> OllamaClient {
+    OllamaClient::new(url.to_string(), "lfm2-1.2b-thinking".to_string(), timeout)
+}
+
+/// Config par défaut (défauts DOCIA — pour référence future worker ;
+/// les tests pilotent le client directement).
+fn cfg() -> Config {
+    Config::from_map(&std::collections::BTreeMap::new())
+}
+
+#[tokio::test]
+async fn chat_json_poste_le_format_force_et_parse_le_contenu() {
+    let serveur = MockServer::start().await;
+    let (systeme, utilisateur) = build_prompt(&profil(), TEXTE);
+    // Contract-test du REQUÊTE : JSON forcé + prompt aux bons rôles.
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(json!({
+            "model": "lfm2-1.2b-thinking",
+            "stream": false,
+            "format": "json",
+            "options": {"temperature": 0.1},
+            "messages": [
+                {"role": "system", "content": systeme},
+                {"role": "user", "content": utilisateur},
+            ],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": {"content": CONTENU_LLM}
+        })))
+        .mount(&serveur)
+        .await;
+
+    let valeur = client(&serveur.uri(), Duration::from_secs(10))
+        .chat_json(&systeme, &utilisateur)
+        .await
+        .expect("stub 200 : réponse attendue");
+
+    let resultat = parse_llm_json(valeur, &profil());
+    // Classification : seul `contrat` survit à la garde.
+    assert_eq!(resultat.classification.len(), 1, "hors liste rejetée");
+    assert_eq!(resultat.classification[0].code, "contrat");
+    assert_eq!(resultat.classification[0].confidence, 0.9);
+    assert!(
+        resultat.classification.iter().all(|s| s.code != "facture"),
+        "`facture` doit être absente"
+    );
+    assert!(
+        resultat
+            .warnings
+            .iter()
+            .any(|w| w == "categorie_hors_liste_rejetee: facture"),
+        "warning de rejet attendu, warnings = {:?}",
+        resultat.warnings
+    );
+    // Champs : titre conservé, date non ISO invalidée (value=None) + warning.
+    assert_eq!(
+        resultat.fields.get("titre").map(|f| f.value.as_deref()),
+        Some(Some("Contrat X"))
+    );
+    assert_eq!(
+        resultat.fields.get("date_debut").map(|f| f.value.clone()),
+        Some(None),
+        "date non YYYY-MM-DD → value=None"
+    );
+    assert!(
+        resultat
+            .warnings
+            .iter()
+            .any(|w| w == "champ_date_invalide: date_debut"),
+        "warning de date invalide attendu, warnings = {:?}",
+        resultat.warnings
+    );
+    // Aucun champ non demandé ne doit apparaître.
+    assert_eq!(resultat.fields.len(), 2);
+    let _ = cfg(); // défauts DOCIA (constructeur worker hors périmètre Task 5)
+}
+
+#[tokio::test]
+async fn reponse_500_est_une_erreur() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("ollama down"))
+        .mount(&serveur)
+        .await;
+    let err = client(&serveur.uri(), Duration::from_secs(5))
+        .chat_json("s", "u")
+        .await
+        .expect_err("500 → Err");
+    assert!(
+        matches!(err, OllamaError::Statut(500, ref corps) if corps.contains("ollama down")),
+        "OllamaError::Statut(500) attendu, obtenu : {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn silence_depasse_le_timeout_du_client() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            // Silence 200 s > timeout du client de test (1 s, brief).
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(200)),
+        )
+        .mount(&serveur)
+        .await;
+    let err = client(&serveur.uri(), Duration::from_secs(1))
+        .chat_json("s", "u")
+        .await
+        .expect_err("timeout → Err");
+    assert!(
+        matches!(err, OllamaError::Delai),
+        "OllamaError::Delai attendu, obtenu : {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn contenu_non_json_est_une_erreur_gardee() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": {"content": "je ne suis pas du JSON"}
+        })))
+        .mount(&serveur)
+        .await;
+    let err = client(&serveur.uri(), Duration::from_secs(5))
+        .chat_json("s", "u")
+        .await
+        .expect_err("content non JSON → Err");
+    assert!(
+        matches!(err, OllamaError::Reponse(_)),
+        "OllamaError::Reponse attendu, obtenu : {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// build_prompt : prompt fermé (unitaire pur — pas de réseau)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prompt_systeme_liste_fermee_champs_et_abstention() {
+    let (systeme, _) = build_prompt(&profil(), TEXTE);
+    // Rôle documentaire.
+    assert!(systeme.contains("documentaire"), "rôle attendu : {systeme}");
+    // Liste FERMÉE : code + label + description de chaque catégorie.
+    assert!(systeme.contains("contrat"));
+    assert!(systeme.contains("Contrat de travail"));
+    assert!(
+        systeme.to_lowercase().contains("ferm"),
+        "consigne de liste fermée attendue : {systeme}"
+    );
+    // Interdiction explicite des codes hors liste.
+    assert!(
+        systeme.contains("facture") || systeme.contains("hors"),
+        "consigne anti-hallucination attendue : {systeme}"
+    );
+    // Schéma des champs (nom + type).
+    assert!(systeme.contains("titre"));
+    assert!(systeme.contains("date_debut"));
+    assert!(systeme.to_lowercase().contains("date"));
+    // Consigne d'abstention (incertain → confidence ≤ 0.3 ou null).
+    assert!(systeme.contains("0.3"), "abstention confidence ≤ 0.3 : {systeme}");
+    assert!(systeme.to_lowercase().contains("null"));
+}
+
+#[test]
+fn prompt_utilisateur_encadre_le_texte_en_json() {
+    let texte = "TEXTE avec \"guillemets\" et\nretour à la ligne";
+    let (_, utilisateur) = build_prompt(&profil(), texte);
+    assert!(
+        utilisateur.starts_with("<document>") && utilisateur.trim_end().ends_with("</document>"),
+        "texte entre balises attendu : {utilisateur:?}"
+    );
+    // Le texte est passé en JSON : guillemets/newlines DOIVENT être échappés.
+    assert!(
+        utilisateur.contains(r#"\"guillemets\""#) && utilisateur.contains(r#"\n"#),
+        "échappement JSON attendu : {utilisateur:?}"
+    );
+    // Round-trip : le JSON interne redonne exactement le texte source.
+    let corps = utilisateur
+        .strip_prefix("<document>")
+        .and_then(|s| s.strip_suffix("</document>"))
+        .map(str::trim)
+        .expect("corps entre balises <document>…</document>");
+    let objet: serde_json::Value =
+        serde_json::from_str(corps).expect("corps <document> : JSON valide");
+    assert_eq!(objet["texte"], texte);
+}

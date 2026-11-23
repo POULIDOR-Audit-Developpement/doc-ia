@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Client Ollama + structuration de la sortie LLM (Task 5, plan
+//! 2026-11-23-doc-ia-v0.1, spec §4.1) :
+//!
+//! - [`OllamaClient::chat_json`] : POST `{base_url}/api/chat` en JSON
+//!   FORCÉ (`format: "json"` — le modèle ne peut pas dériver en prose,
+//!   `stream: false`, température 0.1 pour des sorties reproductibles) ;
+//!   timeout [`crate::config::Config::docia_llm_timeout_secs`] (généreux :
+//!   premier appel à froid sur CPU) ; réseau/timeout/2xx illisible →
+//!   [`OllamaError`] ;
+//! - [`parse_llm_json`] : la sortie du modèle est INDOUVIÉE — un JSON non
+//!   conforme donne un résultat vide (jamais de panic), et tout passe
+//!   dans la garde anti-hallucination
+//!   [`crate::validation::sanitize_result`] avant persistance.
+//!
+//! reqwest rustls (pas de native-tls) — aligné sur hub-client (contrat
+//! Hub sortant, même matrice TLS).
+
+use std::fmt;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::types::{AnalysisResult, Profile};
+use crate::validation::sanitize_result;
+
+/// Erreurs du client Ollama (réseau, timeout, statut HTTP, réponse
+/// illisible) — Display français, jamais de panic.
+#[derive(Debug)]
+pub enum OllamaError {
+    /// Serveur injoignable (connexion refusée, DNS, TLS…).
+    Reseau(String),
+    /// `DOCIA_LLM_TIMEOUT_SECS` dépassé (modèle à froid trop lent compris).
+    Delai,
+    /// Réponse HTTP hors 2xx (statut + corps pour le diagnostic).
+    Statut(u16, String),
+    /// Réponse 2xx mais illisible (JSON invalide, `message.content`
+    /// absent ou contenu non-JSON malgré `format: "json"`).
+    Reponse(String),
+}
+
+impl fmt::Display for OllamaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OllamaError::Reseau(detail) => write!(f, "Ollama injoignable : {detail}"),
+            OllamaError::Delai => write!(f, "Ollama : timeout dépassé"),
+            OllamaError::Statut(statut, corps) => {
+                write!(f, "Ollama : statut HTTP {statut} — {}", corps.trim())
+            }
+            OllamaError::Reponse(detail) => write!(f, "Ollama : réponse illisible ({detail})"),
+        }
+    }
+}
+
+impl std::error::Error for OllamaError {}
+
+/// Client HTTP du service Ollama (réseau interne compose).
+#[derive(Debug, Clone)]
+pub struct OllamaClient {
+    /// URL de base (défaut `http://ollama:11434`, spec §4.1).
+    pub base_url: String,
+    /// Modèle actif (défaut `lfm2-1.2b-thinking`, swappable sans code).
+    pub model: String,
+    /// Timeout des appels (`DOCIA_LLM_TIMEOUT_SECS`).
+    pub timeout: Duration,
+}
+
+impl OllamaClient {
+    pub fn new(base_url: String, model: String, timeout: Duration) -> OllamaClient {
+        OllamaClient {
+            base_url,
+            model,
+            timeout,
+        }
+    }
+
+    /// POST `/api/chat` en JSON forcé ; retourne le `message.content`
+    /// du modèle PARSE en JSON (le contrat `format: "json"` d'Ollama
+    /// garantit un contenu JSON — s'il ne l'est pas, c'est une erreur
+    /// gardée [`OllamaError::Reponse`], jamais une panic).
+    pub async fn chat_json(&self, system: &str, user: &str) -> Result<Value, OllamaError> {
+        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
+        let corps = json!({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            // JSON forcé : sortie contrainte au schéma du prompt (spec §4.1).
+            "stream": false,
+            "format": "json",
+            "options": {"temperature": 0.1},
+        });
+        let http = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .build()
+            .map_err(|err| OllamaError::Reseau(err.to_string()))?;
+        let reponse = http
+            .post(&url)
+            .json(&corps)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    OllamaError::Delai
+                } else {
+                    OllamaError::Reseau(err.to_string())
+                }
+            })?;
+        let statut = reponse.status();
+        if !statut.is_success() {
+            let corps = reponse.text().await.unwrap_or_default();
+            return Err(OllamaError::Statut(statut.as_u16(), corps));
+        }
+        let enveloppe: Value = reponse
+            .json()
+            .await
+            .map_err(|err| OllamaError::Reponse(err.to_string()))?;
+        let contenu = enveloppe
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(|content| content.as_str())
+            .ok_or_else(|| {
+                OllamaError::Reponse(format!("champ message.content absent : {enveloppe}"))
+            })?;
+        serde_json::from_str(contenu)
+            .map_err(|err| OllamaError::Reponse(format!("contenu non-JSON : {err}")))
+    }
+}
+
+/// Parse la sortie LLM en [`AnalysisResult`] — parse GARDÉ : un JSON non
+/// conforme au schéma attendu ne casse rien (`unwrap_or_default`, résultat
+/// vide = aucune proposition) et le résultat passe systématiquement dans
+/// la garde anti-hallucination (`sanitize_result`) : codes hors liste
+/// rejetés + warnings, seuls les champs demandés survivent, dates non ISO
+/// invalidées.
+pub fn parse_llm_json(valeur: Value, profile: &Profile) -> AnalysisResult {
+    // Le LLM peut omettre des clés (typiquement `warnings`, absent du
+    // prompt-réponse attendu) : on ne lui fait JAMAIS confiance pour la
+    // FORME non plus — clés absentes → défauts vides avant désérialisation
+    // (sinon from_value échouerait en bloc et perdrait des propositions
+    // valides ; un LLM honnête mais bavard ne doit pas être pénalisé).
+    let mut valeur = valeur;
+    if let Some(objet) = valeur.as_object_mut() {
+        objet
+            .entry("classification".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        objet
+            .entry("fields".to_string())
+            .or_insert_with(|| json!({}));
+        objet
+            .entry("warnings".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+    }
+    let resultat: AnalysisResult = serde_json::from_value(valeur).unwrap_or_default();
+    sanitize_result(resultat, profile)
+}
