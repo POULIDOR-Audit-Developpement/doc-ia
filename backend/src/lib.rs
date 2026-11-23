@@ -12,6 +12,7 @@
 //! squelette ged-am (ruling C2).
 
 pub mod config;
+pub mod extraction;
 pub mod items;
 pub mod types;
 pub mod validation;

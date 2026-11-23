@@ -11,7 +11,7 @@ description = "Service d'intelligence documentaire du parc POULIDOR : classifica
 [dependencies]
 hub-client = { path = "hub-client" }
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -33,6 +33,15 @@ sqlx = { version = "0.8", default-features = false, features = [
     "json",
 ] }
 
+# Extraction poppler/tesseract en subprocess (extraction.rs) : tokio
+# `process` ci-dessus + tempdir RUNTIME (pages rasterisées avant OCR) —
+# passe de [dev-dependencies] à [dependencies] avec la Task 4.
+tempfile = "3"
+# Moteur JSON du client Ollama (ollama.rs, Task 5) — version/features
+# alignées sur hub-client (reqwest rustls, pas de native-tls) ; gzip et
+# multipart inutiles pour /api/chat.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
 [dev-dependencies]
 # Harness des tests d'intégration — PORTÉ de ged-am (référence du parc,
 # ruling C2) : wiremock JWKS, fixtures RSA, oneshot tower, PostgreSQL réel
@@ -45,9 +54,9 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 base64 = "0.22"
 jsonwebtoken = "9"
-# Cache JWKS + storage registry en tmpdir (convention G3 : zéro écriture
-# dans l'arbre source — dépo app au fil des tasks).
-tempfile = "3"
+# NB : tempfile est passé en [dependencies] (tempdir RUNTIME de
+# l'extraction OCR, Task 4) — il reste disponible aux tests via le deps
+# normal.
 
 [profile.release]
 lto = "thin"
