@@ -44,7 +44,8 @@ pub struct Config {
     /// `"text-v1"`, spec §6.1).
     pub docia_processor: String,
     /// Modèle Ollama actif, swappable sans changement de code (défaut
-    /// `"lfm2-1.2b-thinking"`, spec §4.1).
+    /// `"docia-llm"`, alias du GGUF baké dans l'image — ruling F-③ :
+    /// Qwen3-1.7B Q4_K_M Apache 2.0).
     pub docia_model: String,
     /// URL du service Ollama (réseau interne compose ; défaut
     /// `http://ollama:11434`, spec §4.1).
@@ -86,7 +87,7 @@ impl Config {
                 1,
             ),
             docia_processor: get_or(&lookup, "DOCIA_PROCESSOR", "text-v1"),
-            docia_model: get_or(&lookup, "DOCIA_MODEL", "lfm2-1.2b-thinking"),
+            docia_model: get_or(&lookup, "DOCIA_MODEL", "docia-llm"),
             docia_ollama_url: get_or(&lookup, "DOCIA_OLLAMA_URL", "http://ollama:11434"),
         }
     }

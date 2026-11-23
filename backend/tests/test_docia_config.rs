@@ -9,7 +9,7 @@
 //!
 //! Défauts exacts (brief Task 2) : max_file 50 Mo, min_text 200, texte 2 Mo,
 //! timeout page 30 s, timeout LLM 180 s, rétention 90 j, concurrency 1,
-//! processor text-v1, modèle lfm2-1.2b-thinking, ollama réseau compose.
+//! processor text-v1, modèle docia-llm (baked, ruling F-③), ollama réseau compose.
 
 use doc_ia::config::Config;
 
@@ -89,8 +89,8 @@ fn docia_config_from_env_and_defaults() {
         "défaut processeur texte (spec §6.2)"
     );
     assert_eq!(
-        cfg.docia_model, "lfm2-1.2b-thinking",
-        "défaut modèle LFM2 thinking (spec §4.1)"
+        cfg.docia_model, "docia-llm",
+        "défaut modèle baké docia-llm (ruling F-③ : Qwen3-1.7B)"
     );
     assert_eq!(
         cfg.docia_ollama_url, "http://ollama:11434",

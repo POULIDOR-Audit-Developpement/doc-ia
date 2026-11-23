@@ -65,7 +65,7 @@ impl std::error::Error for OllamaError {}
 pub struct OllamaClient {
     /// URL de base (défaut `http://ollama:11434`, spec §4.1).
     pub base_url: String,
-    /// Modèle actif (défaut `lfm2-1.2b-thinking`, swappable sans code).
+    /// Modèle actif (défaut `docia-llm`, swappable sans code).
     pub model: String,
     /// Timeout des appels (`DOCIA_LLM_TIMEOUT_SECS`).
     pub timeout: Duration,
