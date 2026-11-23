@@ -1,76 +1,64 @@
-import { useState } from 'react'
-import { useAuth, useConfig, useApiQuery, useApiMutation } from '@poulidor/hub-socle'
-import { LoginPrompt } from '@poulidor/hub-socle'
-import { MessageBanner } from '@poulidor/hub-socle'
+import { useAuth, useConfig } from '@poulidor/hub-socle'
+import { LoginPrompt, MessageBanner } from '@poulidor/hub-socle'
+import AnalysesAdmin from './components/AnalysesAdmin'
+
+// Shell Doc IA — console admin UNIQUE de l'app v0.1 (Task 11, plan
+// 2026-11-23-doc-ia-v0.1). Navigation SANS routeur (convention parc, spec §6
+// ged-am) : une seule page, pas d'onglets à une entrée.
+//
+// Rôle (socle useAuth.hasMinRole, hiérarchie viewer<user<manager<admin) :
+// la console appelle des routes gated rôle app admin côté backend
+// (/api/v1/admin/analyses, models/reprocess) — l'onglet n'est donc rendu
+// qu'aux admins ; le backend re-vérifie (fail-closed).
 
 function App() {
   const config = useConfig()
-  const { isAuthenticated } = useAuth()
-  const [name, setName] = useState('')
-
-  // Lecture authentifiée : Bearer injecté automatiquement, no-op si non connecté
-  // (auth: true → requête désactivée sans token), refresh auto sur 401.
-  const itemsQuery = useApiQuery({ queryKey: ['items'], endpoint: '/api/items', auth: true })
-  const items = itemsQuery.data || []
-
-  // Mutations authentifiées (Bearer auto) + invalidation du cache ['items'].
-  const addItem = useApiMutation({ endpoint: '/api/items', method: 'POST', invalidateKeys: [['items']] })
-  const removeItem = useApiMutation({
-    endpoint: ({ id }) => `/api/items/${id}`,
-    method: 'DELETE',
-    invalidateKeys: [['items']],
-  })
-
-  // Erreurs toujours affichables : detail (string OU tableau 422) / message / String
-  // (évite le rendu « [object Object] » quand detail est un objet de validation).
-  const formatError = (err) => {
-    if (!err) return null
-    return err.detail || err.message || String(err)
-  }
-  const error = formatError(itemsQuery.error) || formatError(addItem.error) || formatError(removeItem.error)
+  const { isAuthenticated, user, hasMinRole } = useAuth()
+  const isAdmin = isAuthenticated && Boolean(hasMinRole?.('admin'))
 
   if (!config.loaded) {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
-        <p>Chargement de la configuration...</p>
+        <p>Chargement de la configuration…</p>
       </div>
     )
   }
 
-  const submitAdd = (e) => {
-    e.preventDefault()
-    addItem.mutate({ name }, { onSuccess: () => setName('') })
-  }
-
   return (
-    <div style={{ maxWidth: 720, margin: '0 auto', padding: 24 }}>
+    <div className="hub-shell">
       <MessageBanner />
-      {!isAuthenticated ? (
-        <LoginPrompt />
-      ) : (
-        <>
-          <h1>Doc IA</h1>
-          <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Nouvel item"
-              style={{ flex: 1, padding: 8 }}
-            />
-            <button type="submit" disabled={addItem.isPending}>Ajouter</button>
-          </form>
-          {error && <p role="alert">{error}</p>}
-          {itemsQuery.isLoading && <p>Chargement...</p>}
-          <ul style={{ listStyle: 'none', padding: 0 }}>
-            {items.map((i) => (
-              <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid #e2e8f0' }}>
-                <span>{i.name}</span>
-                <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
+      <main className="hub-container">
+        <header style={{ padding: 'var(--hub-space-5) 0 var(--hub-space-2)' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              justifyContent: 'space-between',
+              gap: 'var(--hub-space-4)',
+              flexWrap: 'wrap',
+            }}
+          >
+            <h1 style={{ margin: 0, fontSize: 'var(--hub-font-size-2xl)' }}>Doc IA</h1>
+            <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              {isAuthenticated ? `${user?.sub}${isAdmin ? ' · admin' : ''}` : 'non connecté'}
+            </span>
+          </div>
+        </header>
+
+        {!isAuthenticated ? (
+          <LoginPrompt />
+        ) : isAdmin ? (
+          <AnalysesAdmin />
+        ) : (
+          <div className="card">
+            <h2>Accès réservé</h2>
+            <p style={{ color: 'var(--hub-color-muted)' }}>
+              La console doc-ia est réservée aux administrateurs de l&apos;application
+              (rôle app admin). Contactez un administrateur du Hub pour l&apos;obtenir.
+            </p>
+          </div>
+        )}
+      </main>
     </div>
   )
 }
