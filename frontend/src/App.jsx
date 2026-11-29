@@ -15,7 +15,7 @@ import AnalysesAdmin from './components/AnalysesAdmin'
 
 function App() {
   const config = useConfig()
-  const { isAuthenticated, user, hasMinRole } = useAuth()
+  const { isAuthenticated, hasMinRole } = useAuth()
   const isAdmin = isAuthenticated && Boolean(hasMinRole?.('admin'))
 
   // Thème (contrat root.jsx du template HUBapp_TEMPLATE_base) : l'attribut
@@ -40,23 +40,6 @@ function App() {
       <Header theme={theme} toggleTheme={toggleTheme} />
       <MessageBanner />
       <main className="hub-container">
-        <header style={{ padding: 'var(--hub-space-5) 0 var(--hub-space-2)' }}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'baseline',
-              justifyContent: 'space-between',
-              gap: 'var(--hub-space-4)',
-              flexWrap: 'wrap',
-            }}
-          >
-            <h1 style={{ margin: 0, fontSize: 'var(--hub-font-size-2xl)' }}>Doc IA</h1>
-            <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-              {isAuthenticated ? `${user?.sub}${isAdmin ? ' · admin' : ''}` : 'non connecté'}
-            </span>
-          </div>
-        </header>
-
         {!isAuthenticated ? (
           <LoginPrompt />
         ) : isAdmin ? (
