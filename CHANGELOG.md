@@ -1,5 +1,16 @@
 # Changelog - Doc IA
 
+## [0.3.2] - 29 novembre 2026
+
+### 🩹 Credentials M2M persistantes — volume storage_data:/app/storage
+
+- **Cause** : `/app/storage` vivait dans la couche container (aucun
+  volume) — les credentials M2M obtenues par self-healing T1 étaient
+  effacées à chaque recréation du conteneur api, et la réinscription
+  anonyme était refusée 401 « Token M2M requis » (règle Hub 25/11/2026).
+- **Fix** : volume nommé `storage_data` monté sur `/app/storage`
+  (miroir canary-socle / ged-am), credentials et cache JWKS désormais
+  persistants d'un boot à l'autre.
 ## [0.3.1] - 29 novembre 2026
 
 ### 🩹 Migration métier jamais appliquée — collision de version 001 avec le socle
