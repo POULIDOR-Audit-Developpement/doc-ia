@@ -1,5 +1,19 @@
 # Changelog - Doc IA
 
+## [0.2.0] - 29 novembre 2026
+
+### 🧱 Socle 2.41.0 (fork template Rust)
+
+- **Pin socle** : `APP_SOCLE_TARGET` 2.39.0 → 2.41.0 (`.env.example` + `.env`,
+  clé socle uniquement) — exposé au runtime (`/api/health` → `socle_version`).
+- **Re-vendor hub-client** depuis HUBsocle/rust head : écritures atomiques
+  credentials + cache JWKS (tmp+rename, purge résidu), register idempotent
+  (X-Hub-Register-Idempotent), surcharge HUB_CLIENT_STORAGE_DIR. Le flock
+  resync (77047ad) était déjà vendored. Adaptations locales préservées :
+  défaut `HUB_TRANSFERT_SLUG` (file-transfert), commentaires app ; diff
+  résiduel vs HUBsocle = ces adaptations seulement.
+- cargo test : 13 suites OK, 0 échec.
+
 Historique des modifications de l'application.
 
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
