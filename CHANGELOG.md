@@ -1,5 +1,15 @@
 # Changelog - Doc IA
 
+## [0.3.3] - 29 novembre 2026
+
+### 🩹 Retrait du header de page dupliqué (titre + identité user)
+
+- Depuis l'arrivée du Header global socle (0.3.0), le titre « Doc IA »
+  s'affichait en double et l'identité user (sub + rôle) n'apportait
+  rien — les deux sont retirés ; le Header global fait foi.
+- Contenu console inchangé (gating admin conservé) ; `user` retiré du
+  destructuring useAuth (devenu inutilisé). Vérifié : vite build OK,
+  chaînes « non connecté » / « · admin » absentes du bundle.
 ## [0.3.2] - 29 novembre 2026
 
 ### 🩹 Credentials M2M persistantes — volume storage_data:/app/storage
