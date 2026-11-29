@@ -1,5 +1,23 @@
 # Changelog - Doc IA
 
+## [0.3.1] - 29 novembre 2026
+
+### 🩹 Migration métier jamais appliquée — collision de version 001 avec le socle
+
+- **Cause** : le runner socle (hub-client `database.rs`) marque les
+  migrations par numéro de version seul dans `schema_migrations` — la
+  `001_create_items.sql` du crate, appliquée à l'init de la base,
+  faisait silencieusement sauter `001_docia_analyses.sql` (« 0
+  migration(s) appliquée(s) » au boot).
+- **Effet** : tables `analyses`/`jobs` jamais créées, worker en boucle
+  « relation "jobs" does not exist » (toutes les 2 s en prod).
+- **Fix** : migration renumérotée `100_docia_analyses.sql` (contenu SQL
+  inchangé) ; contrat posé — toute migration métier doc-ia porte un
+  numéro > 09x socle. Commentaire worker.rs aligné.
+- **Tests** : nouveau test de non-régression
+  `migration_100_applies_despite_recorded_lower_version` (tracker
+  pré-ensemencé 001 → la 100 doit s'appliquer) — 2 passed sur
+  PostgreSQL jetable.
 ## [0.3.0] - 29 novembre 2026
 
 ### ✨ Shell socle complet — Header version/dark mode/déconnexion
