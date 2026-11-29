@@ -8,6 +8,12 @@ import { ErrorBoundary } from '@poulidor/hub-socle'
 import { ConfigProvider } from '@poulidor/hub-socle'
 import { AuthProvider } from '@poulidor/hub-socle'
 import { queryClient } from '@poulidor/hub-socle'
+// Contrat CSS des composants socle (REFERENCE-APP-FINE.md §5.7) : les classes
+// émises par les composants du paquet (header, message-*, login-prompt, btn…)
+// ne sont PAS dans le build HUBCSS — sans cet import, Header / MessageBanner
+// s'affichent sans style. Ordre : après les liens design-system de index.html,
+// avant le CSS applicatif.
+import '@poulidor/hub-socle/styles.css'
 import './styles/index.css'
 
 // Arbre providers : ErrorBoundary > ConfigProvider > AuthProvider > QueryClientProvider

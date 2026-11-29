@@ -145,3 +145,49 @@
   background: var(--hub-color-danger-soft);
   color: var(--hub-color-danger);
 }
+
+/* ============ Shell applicatif (hub-shell > header > hub-container) ============ */
+/* Recette canonique HUBCSS (HOW2USE.md). Le header global est HORS périmètre
+   HUBCSS : sa barre (surface, ombre, répartition, empilement mobile) se style
+   ICI, en tokens --hub-* uniquement. Les classes composants du Header socle
+   (header-version, theme-toggle, status-*, btn-*) viennent de
+   '@poulidor/hub-socle/styles.css' (main.jsx) — ne pas les dupliquer. */
+
+.loading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100dvh;
+  font-size: 1.2rem;
+  color: var(--hub-color-muted);
+}
+
+/* Barre du header GLOBAL ciblée par imbrication .hub-shell > header : l'app
+   a un <header> de page inline DANS main.hub-container (titre Doc IA + user)
+   dont les styles inline ne couvrent que le padding — un `header` nu ici lui
+   ajouterait background/ombre/flex (changement visuel non désiré). */
+.hub-shell > header {
+  background: var(--hub-color-surface);
+  padding: 15px 20px;
+  box-shadow: var(--shadow-hub);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+/* Titre du header global (le h1 de page « Doc IA » n'est pas concerné :
+   il vit sous main.hub-container, pas sous un header direct de .hub-shell). */
+.hub-shell > header h1 {
+  font-size: var(--hub-font-size-2xl);
+  color: var(--hub-color-accent);
+}
+
+/* Mobile : les groupes du header s'empilent au lieu de déborder
+   horizontalement (le flex space-between compressait les libellés). */
+@media (max-width: 768px) {
+  .hub-shell > header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}

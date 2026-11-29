@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react'
 import { useAuth, useConfig } from '@poulidor/hub-socle'
-import { LoginPrompt, MessageBanner } from '@poulidor/hub-socle'
+import { LoginPrompt, MessageBanner, MessageArchive } from '@poulidor/hub-socle'
+import Header from '@poulidor/hub-socle/components/Header.jsx'
 import AnalysesAdmin from './components/AnalysesAdmin'
 
 // Shell Doc IA — console admin UNIQUE de l'app v0.1 (Task 11, plan
@@ -16,9 +18,18 @@ function App() {
   const { isAuthenticated, user, hasMinRole } = useAuth()
   const isAdmin = isAuthenticated && Boolean(hasMinRole?.('admin'))
 
+  // Thème (contrat root.jsx du template HUBapp_TEMPLATE_base) : l'attribut
+  // data-theme sur <html> pilote le dark mode des tokens --hub-* HUBCSS.
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'light')
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    localStorage.setItem('theme', theme)
+  }, [theme])
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+
   if (!config.loaded) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
+      <div className="loading">
         <p>Chargement de la configuration…</p>
       </div>
     )
@@ -26,6 +37,7 @@ function App() {
 
   return (
     <div className="hub-shell">
+      <Header theme={theme} toggleTheme={toggleTheme} />
       <MessageBanner />
       <main className="hub-container">
         <header style={{ padding: 'var(--hub-space-5) 0 var(--hub-space-2)' }}>
@@ -59,6 +71,9 @@ function App() {
           </div>
         )}
       </main>
+
+      {/* Messagerie Hub (SSE) — flottants, null si non authentifié */}
+      <MessageArchive />
     </div>
   )
 }
