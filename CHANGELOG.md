@@ -1,5 +1,22 @@
 # Changelog - Doc IA
 
+## [0.3.0] - 29 novembre 2026
+
+### ✨ Shell socle complet — Header version/dark mode/déconnexion
+
+- `App.jsx` : Header socle (`components/Header.jsx`) en premier enfant de
+  `.hub-shell` — badge version, statut Hub, dark mode persisté
+  (`data-theme` + localStorage), Connexion/Déconnexion ; MessageArchive
+  en flottant. Console AnalysesAdmin, gating rôle admin et header de page
+  inline inchangés (une seule instance de MessageBanner).
+- `main.jsx` : import du contrat CSS des composants socle
+  (`@poulidor/hub-socle/styles.css`, §5.7) — corrige le rendu nu de
+  MessageBanner (contrat absent de ce fork).
+- `styles/index.css` : barre du header global ciblée `.hub-shell > header`
+  (le header de page inline ne porte que le padding en style inline) +
+  `.loading` — tokens `--hub-*` uniquement.
+- Parité HUBapp_TEMPLATE_base (routes/root.jsx). Vérifié : vite build OK,
+  lint-classes 0 classe fantôme.
 ## [0.2.0] - 29 novembre 2026
 
 ### 🧱 Socle 2.41.0 (fork template Rust)
