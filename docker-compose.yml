@@ -111,6 +111,13 @@ services:
       - DOCIA_MODEL=${DOCIA_MODEL:-docia-llm}
     volumes:
       - uploads_data:/app/uploads
+      # Credentials M2M + cache JWKS — persistants (fix gap doc-ia 0.3.2,
+      # miroir canary-socle) : sans volume, les credentials vivent dans la
+      # couche container et sont perdus à chaque recréation → réinscription
+      # anonyme refusée 401 « Token M2M requis » à chaque boot (règle Hub
+      # 25/11/2026 : modifier une app existante exige le jeton du SA
+      # propriétaire).
+      - storage_data:/app/storage
       # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
       - ./ssl:/app/ssl
     ports:
@@ -263,6 +270,8 @@ volumes:
     name: ${APP_SLUG:-doc-ia}-postgres-data
   uploads_data:
     name: ${APP_SLUG:-doc-ia}-uploads-data
+  storage_data:
+    name: ${APP_SLUG:-doc-ia}-storage-data
   # Blobs ollama (modèle docia-llm baked, pré-rempli depuis l'image).
   ollama_models:
     name: ${APP_SLUG:-doc-ia}-ollama-models
