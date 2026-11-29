@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Migration `001_docia_analyses.sql` (Task 3, plan 2026-11-23-doc-ia-v0.1)
+//! Migration `100_docia_analyses.sql` (Task 3, plan 2026-11-23-doc-ia-v0.1)
 //! — tables `analyses` + `jobs` :
 //! - CHECK `status IN ('pending','running','done','error','skipped')` :
 //!   INSERT `status='bogus'` → erreur de contrainte, `skipped` accepté ;
@@ -19,7 +19,7 @@ use common::{apply_app_migrations, fresh_pool, setup_test_db, teardown_db};
 use serde_json::json;
 
 #[tokio::test]
-async fn migration_001_analyses_jobs_constraints_and_roundtrip() {
+async fn migration_100_analyses_jobs_constraints_and_roundtrip() {
     let Some(db) = setup_test_db().await else { return };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
@@ -144,6 +144,68 @@ async fn migration_001_analyses_jobs_constraints_and_roundtrip() {
         .unwrap();
         assert_eq!(n.0, 1, "index {index} manquant sur {table}");
     }
+
+    pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+/// Non-régression du 29/11/2026 : le runner socle saute par NUMÉRO de
+/// version seul (`schema_migrations.version`) — en prod, la base avait
+/// déjà la `001_create_items.sql` du crate socle, si bien que l'ancien
+/// fichier `001_docia_analyses.sql` était silencieusement ignoré (« 0
+/// migration(s) appliquée(s) », tables métier absentes, worker en
+/// « relation "jobs" does not exist » en boucle). Avec un numéro app
+/// supérieur aux versions socle (100 > 001/090/091), la migration doit
+/// s'appliquer même quand la 001 est déjà enregistrée.
+#[tokio::test]
+async fn migration_100_applies_despite_recorded_lower_version() {
+    let Some(db) = setup_test_db().await else { return };
+    let pool = fresh_pool(&db.url).await;
+
+    // État prod reproduit : tracker présent avec la version 001 du socle.
+    sqlx::query(
+        "CREATE TABLE schema_migrations (\
+         version VARCHAR(10) PRIMARY KEY, \
+         filename VARCHAR(255) NOT NULL, \
+         applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .execute(&pool)
+    .await
+    .expect("create tracker");
+    sqlx::query(
+        "INSERT INTO schema_migrations (version, filename) VALUES ('001', '001_create_items.sql')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed version 001");
+
+    apply_app_migrations(&pool).await;
+
+    let analyses: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'analyses'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        analyses.0, 1,
+        "la migration app 100 doit s'appliquer malgré la 001 déjà enregistrée"
+    );
+    let jobs: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_name = 'jobs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs.0, 1, "table jobs créée par la migration 100");
+    let marked: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM schema_migrations WHERE version = '100'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(marked.0, 1, "version 100 marquée appliquée");
 
     pool.close().await;
     teardown_db(&db.name).await;

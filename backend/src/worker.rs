@@ -523,7 +523,7 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
 /// Purge rétention (plan Task 6) : analyses `done/error/skipped` terminées
 /// depuis plus de `DOCIA_RESULT_RETENTION_DAYS` → DELETE. Les jobs liés
 /// sont supprimés DANS LA MÊME TRANSACTION, avant les analyses (FK sans
-/// CASCADE, migration 001). Stateless — boot puis toutes les 24 h.
+/// CASCADE, migration 100). Stateless — boot puis toutes les 24 h.
 /// `finished_at IS NOT NULL` : une analyse finale jamais horodatée n'est
 /// JAMAIS purgée (conservatrice). Retourne le nombre d'analyses purgées.
 pub async fn sweep_retention(state: &Arc<AppState>) -> usize {

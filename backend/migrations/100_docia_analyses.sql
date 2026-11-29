@@ -3,10 +3,13 @@
 
 -- Task 3, plan 2026-11-23-doc-ia-v0.1 : tables analyses + jobs.
 -- SQL exact du brief (types, CHECK, defaults, index) — pattern migrations
--- ged-am. Remplace la migration démo 001_create_items.sql du scaffold
--- (même préfixe 001 = même version dans schema_migrations : les deux
--- fichiers coexisteraient mal — la 2ᵉ serait silencieusement sautée ;
--- précédent ged-am : la 001 réelle remplace la démo).
+-- ged-am. Version 100 (et non 001) : le runner socle (hub-client
+-- database.rs) marque les migrations par NUMÉRO de version seul dans
+-- schema_migrations — la 001_create_items.sql du crate socle, appliquée
+-- à l'init de la base, faisait silencieusement sauter toute 001 app
+-- (« 0 migration(s) appliquée(s) » au boot, tables métier absentes,
+-- worker en erreur « relation "jobs" does not exist »). Toute
+-- migration métier doc-ia doit porter un numéro > 09x socle.
 --
 -- analyses : une demande d'analyse documentaire (cycle pending → running
 -- → done | error | skipped ; skipped = format non analysable, spec §5).
