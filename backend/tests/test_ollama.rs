@@ -360,3 +360,47 @@ async fn chat_json_sans_images_n_envoie_pas_de_champ_images() {
         corps["messages"][1].get("images")
     );
 }
+
+#[tokio::test]
+async fn parse_llm_json_tolere_alternates_et_confidence_absents() {
+    // v0.4.1 (bug prod 30/11 : toute classification SANS la clé
+    // `alternates` faisait échouer from_value en bloc → AnalysisResult
+    // vide silencieux — 0 catégorie, 0 champ, 0 warning). Réponse
+    // OBSERVÉE en production sur une vraie facture (le modèle omet
+    // fréquemment alternates et la confidence des champs) :
+    // (code "contrat" : celui du profil de test — une entrée hors liste
+    // serait rejetée par la garde, et ce n'est PAS ce que ce test épingle)
+    let valeur = json!({
+        "classification": [{"code": "contrat", "confidence": 0.9}],
+        "fields": {
+            "titre": {"value": "Facture Freebox"},
+            "date_debut": {"value": "02 Octobre 2026"},
+            "montant_total": {"value": "23,99€"}
+        }
+    });
+    let resultat = parse_llm_json(valeur, &profil());
+    assert_eq!(resultat.classification.len(), 1, "suggestion préservée");
+    assert_eq!(resultat.classification[0].code, "contrat");
+    assert!(resultat.classification[0].alternates.is_empty(), "alternates par défaut : vide");
+    assert_eq!(resultat.classification[0].confidence, 0.9);
+    // Champs : tous dans le profil → préservés (dates non ISO invalidées
+    // par la garde, mais les clés EXISTENT avec value=None).
+    assert_eq!(resultat.fields.len(), 2, "champs du profil uniquement");
+    assert_eq!(
+        resultat.fields.get("titre").map(|f| f.value.as_deref()),
+        Some(Some("Facture Freebox"))
+    );
+    assert_eq!(
+        resultat.fields.get("date_debut").map(|f| f.value.as_deref()),
+        Some(None),
+        "date non ISO → value=None + warning (garde)"
+    );
+    assert!(
+        resultat
+            .warnings
+            .iter()
+            .any(|w| w == "champ_date_invalide: date_debut"),
+        "warnings = {:?}",
+        resultat.warnings
+    );
+}

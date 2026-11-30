@@ -56,25 +56,43 @@ pub struct Profile {
 
 /// Suggestion de classification : code + confiance auto-déclarée
 /// (indicative, non calibrée — spec §5) + alternatives.
+///
+/// `#[serde(default)]` sur TOUS les champs (v0.4.1, bug prod 30/11) :
+/// un LLM omet fréquemment `alternates` (et parfois `confidence`) —
+/// sans default, `from_value` échouait EN BLOC et l'analyse perdait
+/// silencieusement sa classification ET tous ses champs (Observation
+/// réelle : classification facture 0.9 + 6 champs remplis → résultat
+/// vide). Un champ omis devient un défaut inoffensif que la garde
+/// `sanitize_result` juge normalement (code "" hors liste → rejeté
+/// + warning).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Suggestion {
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
     pub confidence: f64,
+    #[serde(default)]
     pub alternates: Vec<Alternate>,
 }
 
-/// Alternative de classification (2e choix du modèle).
+/// Alternative de classification (2e choix du modèle) — champs
+/// facultatifs (miroir [`Suggestion`], v0.4.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alternate {
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
     pub confidence: f64,
 }
 
 /// Valeur suggérée pour un champ demandé — `None` = abstention du modèle
-/// (ou invalidation par la garde anti-hallucination).
+/// (ou invalidation par la garde anti-hallucination). `confidence`
+/// facultative (v0.4.1 — miroir [`Suggestion`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldSuggestion {
+    #[serde(default)]
     pub value: Option<String>,
+    #[serde(default)]
     pub confidence: f64,
 }
 
