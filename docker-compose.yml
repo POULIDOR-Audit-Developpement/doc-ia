@@ -156,7 +156,8 @@ services:
       - ALL
 
   # === LLM (Ollama baked offline — cf. docker/Dockerfile.ollama) ===
-  # Le GGUF Qwen3-1.7B Q4_K_M (Apache 2.0) est téléchargé + importé AU BUILD ;
+  # Le GGUF Qwen2.5-VL-7B-Instruct Q4_K_M (vision, Apache 2.0) + son
+  # PROJECTOR mmproj-F16 sont téléchargés + importés AU BUILD ;
   # au boot, `ollama serve` seul : aucun téléchargement, aucun pull.
   # JAMAIS publié hors du réseau compose (spec §4.1) — l'API seule y parle.
   ollama:
@@ -164,8 +165,10 @@ services:
       context: .
       dockerfile: docker/Dockerfile.ollama
       args:
-        - DOCIA_MODEL_URL=${DOCIA_MODEL_URL:-https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf}
-        - DOCIA_MODEL_SHA256=${DOCIA_MODEL_SHA256:-b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897}
+        - DOCIA_MODEL_URL=${DOCIA_MODEL_URL:-https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf}
+        - DOCIA_MODEL_SHA256=${DOCIA_MODEL_SHA256:-d16776dcd9a28d42758c2958ed3a752aabf20a305252cd64ff2be72b4a78c503}
+        - DOCIA_MMPROJ_URL=${DOCIA_MMPROJ_URL:-https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-F16.gguf}
+        - DOCIA_MMPROJ_SHA256=${DOCIA_MMPROJ_SHA256:-987dd0733033fb5dd9b124d1ca926ae865572e432384eee7618b2eec3e735e17}
     container_name: ${APP_SLUG:-doc-ia}-ollama
     restart: unless-stopped
     networks:
@@ -177,6 +180,10 @@ services:
     environment:
       # Écoute réseau interne seule ; aucun mapping de ports.
       - OLLAMA_HOST=0.0.0.0
+      # Modèle chargé chaud entre les analyses (pas de cold-start timeout
+      # après idle — miroir ged-am) ; les blobs restent en VRAM/GPU via
+      # l'overlay docker-compose.gpu.yml.
+      - OLLAMA_KEEP_ALIVE=30m
     healthcheck:
       test: ["CMD-SHELL", "ollama ls | grep -q docia-llm"]
       interval: 30s
@@ -186,9 +193,10 @@ services:
     deploy:
       resources:
         limits:
-          # 6g : Qwen3-1.7B Q4_K_M sur CPU (v0.1 sans GPU ; overlay
-          # docker-compose.gpu.yml en v1.1).
-          memory: 6g
+          # 12g : Qwen2.5-VL-7B Q4_K_M + mmproj + contexte (le 7B ne tient
+          # pas confortablement sous 6g) ; GPU via overlay
+          # docker-compose.gpu.yml (mode cible v0.4).
+          memory: 12g
     logging:
       driver: "json-file"
       options:
