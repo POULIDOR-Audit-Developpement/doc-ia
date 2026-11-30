@@ -249,3 +249,45 @@ async fn first_page_image_rasterizes_pdf() {
     assert_eq!(mime, "image/png", "le raster doit être servi en image/png");
     assert!(bytes.starts_with(b"\x89PNG"), "le raster doit être un PNG valide");
 }
+
+#[tokio::test]
+async fn first_page_image_refuses_formats_non_decodables_par_ollama() {
+    // Review I-1 : le décodeur image d'Ollama (stb_image) ne supporte pas
+    // TIFF (webp incertain) — leurs octets bruts feraient échouer l'appel
+    // chat (5xx) sur des analyses qui réussissaient en texte seul en
+    // v0.1. Whitelist : png/jpeg/gif/bmp seulement ; tiff/webp → None
+    // (retour au chemin texte seul v0.1, filet si le texte est court).
+    let dir = tempfile::tempdir().expect("tmpdir");
+
+    // TIFF big-endian valide par magic bytes (le contenu n'importe pas :
+    // la fn refuse le mime AVANT toute lecture).
+    let tiff = dir.path().join("page.tiff");
+    std::fs::write(&tiff, [0x49, 0x49, 0x2A, 0x00, 1, 2, 3]).expect("écriture tiff");
+    assert_eq!(
+        first_page_image(&tiff, "image/tiff", &cfg()).await,
+        None,
+        "image/tiff : octets bruts refusés (non décodable par Ollama)"
+    );
+
+    let webp = dir.path().join("page.webp");
+    std::fs::write(&webp, b"RIFF\x00\x00\x00\x00WEBPVP8 ").expect("écriture webp");
+    assert_eq!(
+        first_page_image(&webp, "image/webp", &cfg()).await,
+        None,
+        "image/webp : octets bruts refusés (support incertain)"
+    );
+
+    // PNG/JPEG restent passés tels quels (comportement Task 3).
+    let png = dir.path().join("page.png");
+    std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47]).expect("écriture png");
+    assert!(
+        first_page_image(&png, "image/png", &cfg()).await.is_some(),
+        "image/png : toujours passé"
+    );
+    let jpg = dir.path().join("page.jpg");
+    std::fs::write(&jpg, [0xFF, 0xD8, 0xFF, 0xE0]).expect("écriture jpg");
+    assert!(
+        first_page_image(&jpg, "image/jpeg", &cfg()).await.is_some(),
+        "image/jpeg : toujours passé"
+    );
+}

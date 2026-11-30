@@ -1,4 +1,4 @@
-# Overlay GPU pour doc-ia — v1.1 : PRÊT mais NON actif par défaut (v0.1 CPU).
+# Overlay GPU pour doc-ia — v0.4 : PRÊT mais NON actif par défaut (v0.1 CPU).
 # À ajouter uniquement si l'hôte a le NVIDIA Container Toolkit.
 # Usage : docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d ollama
 services:

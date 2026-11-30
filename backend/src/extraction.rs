@@ -170,17 +170,29 @@ const VISION_DPI: u32 = 100;
 
 /// Rasterise la 1ʳᵉ page du document pour l'analyse vision (design
 /// 2026-11-30-docia-branchement-ged §4.2) : PDF → `pdftoppm -f 1 -l 1
-/// -r 100 -png` ; `image/*` → octets bruts (déjà « raster »). Autres
-/// mimes → `None`. Best-effort : tout incident (fichier absent, launch
-/// impossible, timeout, code non nul, lecture du PNG impossible) →
-/// `None` — JAMAIS de panic : le processor gardera « texte insuffisant »
-/// comme filet final. Miroir ged-am `extraction.rs`.
+/// -r 100 -png` ; images DÉCODABLES par Ollama (stb_image : png/jpeg/gif/
+/// bmp) → octets bruts ; **tiff/webp → None** (review I-1 : le décodeur
+/// ne les supporte pas — leurs octets feraient échouer l'appel chat sur
+/// des analyses qui réussissent en texte seul ; on retombe sur le chemin
+/// v0.1 texte seul). Autres mimes → `None`. Best-effort : tout incident
+/// (fichier absent, launch impossible, timeout, code non nul, lecture du
+/// PNG impossible) → `None` — JAMAIS de panic : le processor gardera
+/// « texte insuffisant » comme filet final. Miroir ged-am `extraction.rs`.
 pub async fn first_page_image(
     path: &Path,
     mime: &str,
     cfg: &Config,
 ) -> Option<(String, Vec<u8>)> {
     if mime.starts_with("image/") {
+        // Whitelist formats décodables par Ollama (review I-1) : tiff/webp
+        // refusés — l'analyse retombe sur le texte seul (v0.1) + le filet.
+        let decodable = mime == "image/png"
+            || mime == "image/jpeg"
+            || mime == "image/gif"
+            || mime == "image/bmp";
+        if !decodable {
+            return None;
+        }
         let bytes = tokio::fs::read(path).await.ok()?;
         return Some((mime.to_string(), bytes));
     }
