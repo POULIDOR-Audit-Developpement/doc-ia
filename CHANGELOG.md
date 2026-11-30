@@ -1,5 +1,18 @@
 # Changelog - Doc IA
 
+## [0.4.1] - 1 décembre 2026
+
+### 🩹 Parse LLM tolérant — plus de résultats perdus silencieusement
+
+- **Bug prod (30/11)** : toute classification du modèle SANS la clé
+  `alternates` (omission fréquente du LLM) faisait échouer la
+  désérialisation EN BLOC → analyse « done » avec 0 catégorie, 0 champ,
+  0 warning (reproduit et vérifié sur une vraie facture).
+- **Fix** : `#[serde(default)]` sur tous les champs de `Suggestion`,
+  `Alternate` et `FieldSuggestion` — une réponse partielle est
+  désormais exploitée (les défauts inoffensifs passent la garde
+  anti-hallucination normalement). Test de non-régression sur la
+  réponse exacte observée en production.
 ## [0.4.0] - 30 novembre 2026
 
 ### 🚀 Vision qwen2.5vl:7b + GPU — analyse texte + layout systématique
