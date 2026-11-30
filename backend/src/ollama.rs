@@ -96,12 +96,30 @@ impl OllamaClient {
     /// garantit un contenu JSON — s'il ne l'est pas, c'est une erreur
     /// gardée [`OllamaError::Reponse`], jamais une panic).
     pub async fn chat_json(&self, system: &str, user: &str) -> Result<Value, OllamaError> {
+        self.chat_json_v(system, user, &[]).await
+    }
+
+    /// Chat multimodal (v0.4, design 2026-11-30-docia-branchement-ged
+    /// §4.2) : `images` = base64 DÉJÀ ENCODÉS, portés par le message user
+    /// (contrat `/api/chat` d'Ollama : champ `images` au niveau du
+    /// message). Vide → champ ABSENT du payload (contrat texte seul
+    /// inchangé, zéro breakage des appels existants).
+    pub async fn chat_json_v(
+        &self,
+        system: &str,
+        user: &str,
+        images: &[String],
+    ) -> Result<Value, OllamaError> {
         let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
+        let mut message_user = json!({"role": "user", "content": user});
+        if !images.is_empty() {
+            message_user["images"] = json!(images);
+        }
         let corps = json!({
             "model": self.model,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                message_user,
             ],
             // JSON forcé : sortie contrainte au schéma du prompt (spec §4.1).
             "stream": false,

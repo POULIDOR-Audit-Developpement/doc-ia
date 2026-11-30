@@ -31,10 +31,11 @@
 use std::path::Path;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 
 use crate::config::Config;
-use crate::extraction::{run_extraction, ExtractionOutcome};
-use crate::ollama::{parse_llm_json, OllamaClient};
+use crate::extraction::{first_page_image, run_extraction, ExtractionOutcome};
+use crate::ollama::{parse_llm_json, OllamaClient, OllamaError};
 use crate::prompt::build_prompt;
 use crate::types::{AnalysisResult, Profile};
 use crate::worker::{Processor, ProcessorError, ProcessorOutput};
@@ -92,9 +93,19 @@ impl Processor for TextV1 {
             Ok(ExtractionOutcome::Text(texte)) => texte,
         };
 
-        // 3. Garde de lisibilité : sous le seuil → propositions vides +
-        //    warning, AUCUN appel LLM (compteur wiremock = 0 en test).
-        if texte.trim().chars().count() < self.cfg.docia_min_text_chars {
+        // 3. Vision systématique (v0.4, design 2026-11-30-docia-branchement-
+        //    ged §4.2) : 1ʳᵉ page rasterisée pour TOUT format analysable
+        //    (PDF natif compris — le layout est décisif facture vs bulletin
+        //    même avec du texte, miroir ged-am v2.1). Best-effort : None si
+        //    la rasterisation échoue (le filet ci-dessous s'applique).
+        let image = first_page_image(&travail, mime, &self.cfg).await;
+
+        // 4. Garde de lisibilité = FILET FINAL : sous le seuil ET aucune
+        //    image disponible → propositions vides + warning, AUCUN appel
+        //    LLM (jamais d'invention sur un document illisible). Une image
+        //    présente donne le signal même sans texte (scans).
+        let texte_ok = texte.trim().chars().count() >= self.cfg.docia_min_text_chars;
+        if !doit_appeler_llm(texte_ok, image.is_some()) {
             return Ok(ProcessorOutput {
                 result: AnalysisResult {
                     warnings: vec!["texte_insuffisant".to_string()],
@@ -104,19 +115,56 @@ impl Processor for TextV1 {
             });
         }
 
-        // 4. Structuration LLM (JSON forcé + garde anti-hallucination).
+        // 5. Structuration LLM (JSON forcé + garde anti-hallucination).
+        //    Image jointe en base64 sur le message user (chat_json_v) ;
+        //    refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS
+        //    texte seul (miroir ged-am `vision_chat`) ; 5xx/timeout → pas
+        //    de retry (Other, retryable côté worker).
         let (systeme, utilisateur) = build_prompt(profile, &texte);
-        let valeur = self
+        let images_b64: Vec<String> = image
+            .as_ref()
+            .map(|(_, bytes)| base64::engine::general_purpose::STANDARD.encode(bytes))
+            .into_iter()
+            .collect();
+        let valeur = match self
             .ollama
-            .chat_json(&systeme, &utilisateur)
+            .chat_json_v(&systeme, &utilisateur, &images_b64)
             .await
-            .map_err(|err| ProcessorError::Other(format!("appel LLM impossible : {err}")))?;
+        {
+            Ok(valeur) => valeur,
+            Err(OllamaError::Statut(code, _))
+                if (400..500).contains(&code) && image.is_some() =>
+            {
+                tracing::warn!(
+                    "vision refusée par le modèle (HTTP {code}) — retry texte seul"
+                );
+                self.ollama
+                    .chat_json(&systeme, &utilisateur)
+                    .await
+                    .map_err(|err| {
+                        ProcessorError::Other(format!("appel LLM impossible : {err}"))
+                    })?
+            }
+            Err(err) => {
+                return Err(ProcessorError::Other(format!(
+                    "appel LLM impossible : {err}"
+                )));
+            }
+        };
         let result = parse_llm_json(valeur, profile);
         Ok(ProcessorOutput {
             result,
             text: texte,
         })
     }
+}
+
+/// Filet de lisibilité v0.4 (design §4.2) : le LLM est appelé dès qu'un
+/// signal existe — texte suffisant OU image 1ʳᵉ page (vision systématique).
+/// Sous le seuil ET sans image (rasterisation KO) → propositions vides +
+/// warning, aucun appel (jamais d'invention sur un document illisible).
+fn doit_appeler_llm(texte_ok: bool, image_presente: bool) -> bool {
+    texte_ok || image_presente
 }
 
 /// Lit les 16 premiers octets du fichier (signature mime). Fichier
@@ -164,6 +212,27 @@ fn sniff_mime(magique: &[u8; 16]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filet_lisibilite_ni_texte_ni_image() {
+        // Filet v0.4 (design §4.2) : propositions vides + warning
+        // UNIQUEMENT quand le texte est insuffisant ET qu'aucune image
+        // n'est disponible (rasterisation KO). Dès qu'un signal existe,
+        // le LLM est appelé.
+        assert!(
+            !doit_appeler_llm(false, None::<&(String, Vec<u8>)>.is_some()),
+            "ni texte ni image → filet (aucun appel)"
+        );
+        assert!(
+            doit_appeler_llm(false, true),
+            "texte insuffisant + image → vision (l'image est le signal)"
+        );
+        assert!(
+            doit_appeler_llm(true, false),
+            "texte suffisant sans image → texte seul"
+        );
+        assert!(doit_appeler_llm(true, true), "les deux → trivial");
+    }
 
     #[test]
     fn sniff_mime_reconnait_les_formats_v01() {

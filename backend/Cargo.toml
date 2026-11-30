@@ -57,6 +57,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # déjà dans Cargo.lock (déps transitives socle) — passage en direct.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 async-trait = "0.1"
+# Encodage base64 de l'image 1ʳᵉ page pour la vision (v0.4, chat_json_v)
+# — déjà dans Cargo.lock via hub-client ; passage en direct.
+base64 = "0.22"
 
 [dev-dependencies]
 # Harness des tests d'intégration — PORTÉ de ged-am (référence du parc,
@@ -68,7 +71,6 @@ rsa = { version = "0.9", features = ["pem"] }
 rand = "0.8"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-base64 = "0.22"
 jsonwebtoken = "9"
 # NB : tempfile est passé en [dependencies] (tempdir RUNTIME de
 # l'extraction OCR, Task 4) — il reste disponible aux tests via le deps

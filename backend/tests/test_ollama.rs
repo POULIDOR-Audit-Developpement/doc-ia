@@ -290,3 +290,73 @@ fn prompt_exemple_few_shot_est_un_json_conforme_au_schema() {
         "schéma : tableau classification fermé (]) avant la clé fields : {systeme}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// chat_json_v : chat multimodal vision (v0.4, plan 2026-11-30-docia-v04-vision)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn chat_json_v_porte_les_images_dans_le_message_user() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": {"content": CONTENU_LLM}
+        })))
+        .mount(&serveur)
+        .await;
+    const B64: &str = "aVJhdmVycG9pcg=="; // base64 arbitraire (PNG fictif)
+
+    client(&serveur.uri(), Duration::from_secs(10))
+        .chat_json_v("systeme", "utilisateur", &[B64.to_string()])
+        .await
+        .expect("stub 200 : réponse attendue");
+
+    let requetes = serveur
+        .received_requests()
+        .await
+        .expect("requêtes reçues");
+    assert_eq!(requetes.len(), 1, "un seul appel /api/chat");
+    let corps: serde_json::Value = serde_json::from_slice(&requetes[0].body)
+        .expect("corps JSON");
+    let user = &corps["messages"][1];
+    assert_eq!(user["role"], "user", "message user attendu en [1]");
+    assert_eq!(user["content"], "utilisateur");
+    assert_eq!(
+        user["images"],
+        json!([B64]),
+        "les images base64 DOIVENT être portées par le message user"
+    );
+    // Les invariants du contrat chat restent intacts.
+    assert_eq!(corps["format"], "json", "JSON forcé inchangé");
+    assert_eq!(corps["stream"], false, "stream inchangé");
+    assert_eq!(corps["options"]["temperature"], 0.1);
+}
+
+#[tokio::test]
+async fn chat_json_sans_images_n_envoie_pas_de_champ_images() {
+    // Zéro breakage : l'ancien chemin (texte seul) ne doit PAS introduire
+    // un champ images vide (Ollama tolère, mais le contrat reste minimal).
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "message": {"content": CONTENU_LLM}
+        })))
+        .mount(&serveur)
+        .await;
+
+    client(&serveur.uri(), Duration::from_secs(10))
+        .chat_json_v("s", "u", &[])
+        .await
+        .expect("stub 200");
+
+    let requetes = serveur.received_requests().await.expect("requêtes reçues");
+    let corps: serde_json::Value = serde_json::from_slice(&requetes[0].body)
+        .expect("corps JSON");
+    assert!(
+        corps["messages"][1].get("images").is_none(),
+        "aucune image → champ images absent, obtenu : {:?}",
+        corps["messages"][1].get("images")
+    );
+}

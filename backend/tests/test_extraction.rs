@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use doc_ia::config::Config;
-use doc_ia::extraction::{run_extraction, ExtractionOutcome};
+use doc_ia::extraction::{first_page_image, run_extraction, ExtractionOutcome};
 
 /// Dossier des fixtures committées (chemin de compilation = backend/).
 fn fixtures_dir() -> PathBuf {
@@ -188,4 +188,106 @@ fn run_extraction_blocking(path: &Path) -> String {
                 other => panic!("Text attendu, obtenu {other:?}"),
             }
         })
+}
+
+// === first_page_image (vision v0.4, plan 2026-11-30-docia-v04-vision) ===
+
+/// True si `pdftoppm` est résoluble sur le PATH (miroir `tesseract_sur_path`).
+fn pdftoppm_sur_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("pdftoppm").is_file())
+        })
+        .unwrap_or(false)
+}
+
+/// Garde des tests de rasterisation : skip gracieux si pdftoppm absent.
+fn skip_sans_pdftoppm(nom: &str) -> bool {
+    if pdftoppm_sur_path() {
+        return false;
+    }
+    eprintln!("⏭️ SKIP {nom} : pdftoppm absent du PATH (voir tests/fixtures/README.md)");
+    true
+}
+
+#[tokio::test]
+async fn first_page_image_reads_image_files_directly() {
+    // Image : pas de rasterisation — les octets du fichier sont renvoyés
+    // tels quels (miroir ged-am : tesseract n'est pas requis ici).
+    let path = fixtures_dir().join("photo.png");
+    let attendu = std::fs::read(&path).expect("fixture photo.png");
+    let got = first_page_image(&path, "image/png", &cfg()).await;
+    assert_eq!(
+        got,
+        Some(("image/png".to_string(), attendu)),
+        "les octets bruts de l'image doivent transmettre tels quels"
+    );
+}
+
+#[tokio::test]
+async fn first_page_image_absent_file_is_none() {
+    // Best-effort : fichier absent → None (jamais de panic — le processor
+    // gardera « texte insuffisant » comme filet final).
+    let path = fixtures_dir().join("inexistant.pdf");
+    assert_eq!(
+        first_page_image(&path, "application/pdf", &cfg()).await,
+        None,
+        "un fichier absent doit donner None, pas une erreur"
+    );
+}
+
+#[tokio::test]
+async fn first_page_image_rasterizes_pdf() {
+    // PDF : rasterisation pdftoppm de la 1ʳᵉ page UNIQUEMENT (-f 1 -l 1),
+    // résultat PNG (header magic vérifié).
+    if skip_sans_pdftoppm("first_page_image_rasterizes_pdf") {
+        return;
+    }
+    let path = fixtures_dir().join("sample_native.pdf");
+    let got = first_page_image(&path, "application/pdf", &cfg()).await;
+    let (mime, bytes) = got.expect("rasterisation attendue pour un PDF valide");
+    assert_eq!(mime, "image/png", "le raster doit être servi en image/png");
+    assert!(bytes.starts_with(b"\x89PNG"), "le raster doit être un PNG valide");
+}
+
+#[tokio::test]
+async fn first_page_image_refuses_formats_non_decodables_par_ollama() {
+    // Review I-1 : le décodeur image d'Ollama (stb_image) ne supporte pas
+    // TIFF (webp incertain) — leurs octets bruts feraient échouer l'appel
+    // chat (5xx) sur des analyses qui réussissaient en texte seul en
+    // v0.1. Whitelist : png/jpeg/gif/bmp seulement ; tiff/webp → None
+    // (retour au chemin texte seul v0.1, filet si le texte est court).
+    let dir = tempfile::tempdir().expect("tmpdir");
+
+    // TIFF big-endian valide par magic bytes (le contenu n'importe pas :
+    // la fn refuse le mime AVANT toute lecture).
+    let tiff = dir.path().join("page.tiff");
+    std::fs::write(&tiff, [0x49, 0x49, 0x2A, 0x00, 1, 2, 3]).expect("écriture tiff");
+    assert_eq!(
+        first_page_image(&tiff, "image/tiff", &cfg()).await,
+        None,
+        "image/tiff : octets bruts refusés (non décodable par Ollama)"
+    );
+
+    let webp = dir.path().join("page.webp");
+    std::fs::write(&webp, b"RIFF\x00\x00\x00\x00WEBPVP8 ").expect("écriture webp");
+    assert_eq!(
+        first_page_image(&webp, "image/webp", &cfg()).await,
+        None,
+        "image/webp : octets bruts refusés (support incertain)"
+    );
+
+    // PNG/JPEG restent passés tels quels (comportement Task 3).
+    let png = dir.path().join("page.png");
+    std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47]).expect("écriture png");
+    assert!(
+        first_page_image(&png, "image/png", &cfg()).await.is_some(),
+        "image/png : toujours passé"
+    );
+    let jpg = dir.path().join("page.jpg");
+    std::fs::write(&jpg, [0xFF, 0xD8, 0xFF, 0xE0]).expect("écriture jpg");
+    assert!(
+        first_page_image(&jpg, "image/jpeg", &cfg()).await.is_some(),
+        "image/jpeg : toujours passé"
+    );
 }

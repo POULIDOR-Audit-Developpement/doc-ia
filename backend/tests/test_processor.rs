@@ -22,7 +22,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::{map, received_count};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use doc_ia::config::Config;
@@ -102,6 +102,22 @@ fn tesseract_sur_path() -> bool {
         .unwrap_or(false)
 }
 
+/// True si `pdftoppm` est résoluble sur le PATH (rasterisation vision v0.4).
+fn pdftoppm_sur_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("pdftoppm").is_file()))
+        .unwrap_or(false)
+}
+
+/// Garde des tests de rasterisation : skip gracieux si pdftoppm absent.
+fn skip_sans_pdftoppm(nom: &str) -> bool {
+    if pdftoppm_sur_path() {
+        return false;
+    }
+    eprintln!("⏭️ SKIP {nom} : pdftoppm absent du PATH");
+    true
+}
+
 #[tokio::test]
 async fn pdf_natif_et_stub_llm_produisent_une_classification() {
     let serveur = MockServer::start().await;
@@ -161,11 +177,17 @@ async fn docx_est_skipped_format_non_supporte() {
 }
 
 #[tokio::test]
-async fn texte_insuffisant_sans_appel_llm_tiny_pdf() {
+async fn tiny_pdf_analyse_par_vision_meme_sans_texte() {
+    // v0.4 vision systématique (design §4.2) : tiny.pdf a (presque) pas de
+    // texte (< DOCIA_MIN_TEXT_CHARS) MAIS la 1ʳᵉ page est rasterisable →
+    // l'image fournit le signal : le LLM EST appelé et les propositions
+    // du stub sont conservées (plus de propositions vides). L'extracte
+    // OCR du texte exige tesseract ; le raster exige pdftoppm.
     if !tesseract_sur_path() {
-        // tiny.pdf (5 chars < 20) déclenche le fallback OCR : tesseract est
-        // requis pour CE test (garde identique à test_extraction.rs).
-        eprintln!("⏭️ SKIP texte_insuffisant_sans_appel_llm_tiny_pdf : tesseract absent du PATH");
+        eprintln!("⏭️ SKIP tiny_pdf_analyse_par_vision_meme_sans_texte : tesseract absent du PATH");
+        return;
+    }
+    if skip_sans_pdftoppm("tiny_pdf_analyse_par_vision_meme_sans_texte") {
         return;
     }
     let serveur = MockServer::start().await;
@@ -175,22 +197,29 @@ async fn texte_insuffisant_sans_appel_llm_tiny_pdf() {
     let out = processeur(&serveur.uri())
         .process("a-tiny", &profil(), &source)
         .await
-        .expect("document trop court : Ok + warning attendu");
+        .expect("image présente : le LLM est consulté, Ok attendu");
 
-    assert_eq!(out.result.warnings, vec!["texte_insuffisant".to_string()]);
-    assert!(out.result.classification.is_empty(), "rien n'est inventé");
-    assert!(out.result.fields.is_empty(), "rien n'est inventé");
+    assert!(
+        !out.result.warnings.contains(&"texte_insuffisant".to_string()),
+        "l'image fournit le signal : pas de filet, warnings = {:?}",
+        out.result.warnings
+    );
+    assert_eq!(out.result.classification.len(), 1, "propositions du stub");
     assert_eq!(
         received_count(&serveur, "POST", "/api/chat").await,
-        0,
-        "AUCUN appel au stub (compteur wiremock = 0)"
+        1,
+        "le LLM a été consulté même sans texte exploitable"
     );
 }
 
 #[tokio::test]
-async fn garde_lisibilite_prouvee_sans_ocr() {
-    // Même garde que tiny.pdf, prouvée sur un texte RICHE (sample_native,
-    // poppler seul — pas de tesseract requis) : seuil élevé via config.
+async fn vision_systematique_meme_sous_seuil_eleve() {
+    // v0.4 : le seuil ne court-circuite PLUS dès qu'une image est
+    // disponible — sample_native sous un seuil artificiellement élevé
+    // (poppler seul, pas de tesseract requis) → LLM appelé avec image.
+    if skip_sans_pdftoppm("vision_systematique_meme_sous_seuil_eleve") {
+        return;
+    }
     let serveur = MockServer::start().await;
     monter_stub_llm(&serveur).await;
     let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
@@ -202,14 +231,18 @@ async fn garde_lisibilite_prouvee_sans_ocr() {
     let out = processeur
         .process("a-seuil", &profil(), &source)
         .await
-        .expect("document sous le seuil : Ok + warning attendu");
+        .expect("image présente : le LLM est consulté, Ok attendu");
 
-    assert_eq!(out.result.warnings, vec!["texte_insuffisant".to_string()]);
-    assert!(out.result.classification.is_empty());
+    assert!(
+        !out.result.warnings.contains(&"texte_insuffisant".to_string()),
+        "l'image fournit le signal : pas de filet, warnings = {:?}",
+        out.result.warnings
+    );
+    assert_eq!(out.result.classification.len(), 1);
     assert_eq!(
         received_count(&serveur, "POST", "/api/chat").await,
-        0,
-        "AUCUN appel LLM sous le seuil de lisibilité"
+        1,
+        "le LLM a été consulté (vision systématique)"
     );
 }
 
@@ -237,4 +270,85 @@ async fn stub_offline_erreur_other_source_survit() {
     // la copie interne est garantie par le Drop du TempDir (scope de la
     // fonction, y compris sur ce chemin Err).
     assert!(source.exists(), "fichier source survit à l'appel en erreur");
+}
+
+
+// ---------------------------------------------------------------------------
+// Vision systématique v0.4 (design 2026-11-30-docia-branchement-ged §4.2)
+// ---------------------------------------------------------------------------
+
+/// Contract-test du PAYLOAD : PDF natif RICHE en texte → l'appel LLM porte
+/// quand même l'image 1ʳᵉ page (le layout est décisif facture vs bulletin
+/// même sans OCR — miroir ged-am v2.1). AUCUN seuil requis ici.
+#[tokio::test]
+async fn chat_payload_carries_image_for_native_pdf() {
+    if skip_sans_pdftoppm("chat_payload_carries_image_for_native_pdf") {
+        return;
+    }
+    let serveur = MockServer::start().await;
+    monter_stub_llm(&serveur).await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let out = processeur(&serveur.uri())
+        .process("a-vision", &profil(), &source)
+        .await
+        .expect("stub 200 : Ok attendu");
+    assert_eq!(out.result.classification.len(), 1);
+
+    let requetes = serveur.received_requests().await.expect("requêtes reçues");
+    let corps: serde_json::Value = serde_json::from_slice(&requetes[0].body)
+        .expect("corps JSON");
+    let images = corps["messages"][1]["images"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !images.is_empty(),
+        "PDF natif : l'image 1ʳᵉ page DOIT être jointe (vision systématique)"
+    );
+    assert!(
+        images[0].as_str().map(|b| !b.is_empty()).unwrap_or(false),
+        "image base64 non vide attendue"
+    );
+}
+
+/// Refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS texte seul
+/// (miroir ged-am vision_chat) : 2ᵉ requête SANS champ images.
+#[tokio::test]
+async fn vision_4xx_retries_text_only() {
+    if skip_sans_pdftoppm("vision_4xx_retries_text_only") {
+        return;
+    }
+    let serveur = MockServer::start().await;
+    // Mock 400 NE MATCHANT QUE la requête multimodale (images présentes) :
+    // le retry texte seul (sans champ images) échoue à matcher → tombe sur
+    // le stub 200 monté après. C'est la 2ᵉ requête qui prouve le retry.
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(serde_json::json!({
+            "messages": [{}, {"images": []}]
+        })))
+        .respond_with(ResponseTemplate::new(400).set_body_string("pas d'image pour moi"))
+        .mount(&serveur)
+        .await;
+    monter_stub_llm(&serveur).await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let out = processeur(&serveur.uri())
+        .process("a-4xx", &profil(), &source)
+        .await
+        .expect("retry texte seul : Ok attendu");
+    assert_eq!(out.result.classification.len(), 1, "propositions du 2ᵉ appel");
+
+    let requetes = serveur.received_requests().await.expect("requêtes reçues");
+    assert_eq!(requetes.len(), 2, "1 appel vision (400) + 1 retry texte");
+    let premiere: serde_json::Value =
+        serde_json::from_slice(&requetes[0].body).expect("corps JSON");
+    assert!(
+        !premiere["messages"][1]["images"].is_null(),
+        "1ʳᵉ requête : multimodale"
+    );
+    let deuxieme: serde_json::Value =
+        serde_json::from_slice(&requetes[1].body).expect("corps JSON");
+    assert!(
+        deuxieme["messages"][1].get("images").is_none(),
+        "2ᵉ requête : texte seul, champ images absent"
+    );
 }

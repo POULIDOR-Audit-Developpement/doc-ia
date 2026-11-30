@@ -163,6 +163,72 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
+/// DPI de rasterisation de la 1ʳᵉ page pour la vision (v0.4) — miroir
+/// ged-am (le layout est décisif même à 100 dpi ; l'OCR texte, lui, reste
+/// à `OCR_DPI` 300).
+const VISION_DPI: u32 = 100;
+
+/// Rasterise la 1ʳᵉ page du document pour l'analyse vision (design
+/// 2026-11-30-docia-branchement-ged §4.2) : PDF → `pdftoppm -f 1 -l 1
+/// -r 100 -png` ; images DÉCODABLES par Ollama (stb_image : png/jpeg/gif/
+/// bmp) → octets bruts ; **tiff/webp → None** (review I-1 : le décodeur
+/// ne les supporte pas — leurs octets feraient échouer l'appel chat sur
+/// des analyses qui réussissent en texte seul ; on retombe sur le chemin
+/// v0.1 texte seul). Autres mimes → `None`. Best-effort : tout incident
+/// (fichier absent, launch impossible, timeout, code non nul, lecture du
+/// PNG impossible) → `None` — JAMAIS de panic : le processor gardera
+/// « texte insuffisant » comme filet final. Miroir ged-am `extraction.rs`.
+pub async fn first_page_image(
+    path: &Path,
+    mime: &str,
+    cfg: &Config,
+) -> Option<(String, Vec<u8>)> {
+    if mime.starts_with("image/") {
+        // Whitelist formats décodables par Ollama (review I-1) : tiff/webp
+        // refusés — l'analyse retombe sur le texte seul (v0.1) + le filet.
+        let decodable = mime == "image/png"
+            || mime == "image/jpeg"
+            || mime == "image/gif"
+            || mime == "image/bmp";
+        if !decodable {
+            return None;
+        }
+        let bytes = tokio::fs::read(path).await.ok()?;
+        return Some((mime.to_string(), bytes));
+    }
+    if mime != "application/pdf" {
+        return None;
+    }
+    let tmp = tempfile::tempdir().ok()?;
+    let prefix = tmp.path().join("vision");
+    let mut command = tokio::process::Command::new("pdftoppm");
+    command
+        .arg("-f")
+        .arg("1")
+        .arg("-l")
+        .arg("1")
+        .arg("-r")
+        .arg(VISION_DPI.to_string())
+        .arg("-png")
+        .arg(path)
+        .arg(&prefix);
+    run_capture(command, cfg).await.ok()?;
+    // pdftoppm pad le suffixe selon le total de pages du document
+    // (`vision-1.png` ici, `vision-01.png` si le PDF en compte 10+) :
+    // on prend le (seul) PNG produit, quel que soit son suffixe.
+    let mut page: Option<PathBuf> = None;
+    for entry in std::fs::read_dir(tmp.path()).ok()? {
+        let entry = entry.ok()?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("png") {
+            page = Some(entry.path());
+            break;
+        }
+    }
+    let page = page?;
+    let bytes = tokio::fs::read(&page).await.ok()?;
+    Some(("image/png".to_string(), bytes))
+}
+
 // ---------------------------------------------------------------------------
 // Tests unitaires internes (miroir ged-am/extraction.rs)
 // ---------------------------------------------------------------------------

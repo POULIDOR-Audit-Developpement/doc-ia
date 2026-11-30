@@ -17,3 +17,12 @@ curl http://localhost:46904/api/health
 ```
 
 Référence du pattern : `HUBsocle/docs/REFERENCE-APP-FINE.md`.
+
+## Modèle d'analyse (vision, v0.4)
+
+Le LLM est **Ollama 100 % local** : `docia-llm` = **Qwen2.5-VL-7B-Instruct** (vision, licence Apache 2.0), baked offline dans l'image au `docker build` (GGUF **+ projector mmproj** téléchargés avec sha256 vérifiés — **aucun pull au boot**, recréation hors ligne possible depuis `/models`).
+
+- **Vision systématique** : chaque PDF/image analysé joint texte **ET** image de la 1ʳᵉ page (le layout est décisif même sur PDF natif) — un scan sans couche texte est analysé par l'image seule.
+- **Filet** : texte insuffisant **et** rasterisation impossible → propositions vides + warning `texte_insuffisant` (jamais d'invention).
+- **GPU** : mode cible via l'overlay `docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d` ; sans GPU, le modèle tourne en CPU (lent). `OLLAMA_KEEP_ALIVE` garde le modèle chaud entre analyses.
+- **Contrat API inchangé** : les apps du parc appellent `POST /api/v1/analyses` + `GET /api/v1/analyses/{id}` en M2M (cf. `backend/m2m_share.yaml`) — le GPU/vision est un upgrade de config, pas de contrat.
