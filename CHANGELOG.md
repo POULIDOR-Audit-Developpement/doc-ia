@@ -1,5 +1,35 @@
 # Changelog - Doc IA
 
+## [0.4.0] - 30 novembre 2026
+
+### 🚀 Vision qwen2.5vl:7b + GPU — analyse texte + layout systématique
+
+- **Modèle vision baked offline** : Qwen2.5-VL-7B-Instruct Q4_K_M
+  (Apache 2.0, ≈ 6 Go) + projector mmproj-F16 (≈ 1,35 Go) téléchargés au
+  build (`Dockerfile.ollama`, 2 blobs, sha256 vérifiés), importés en
+  `docia-llm` — aucun pull au boot, recréation hors ligne depuis
+  `/models` (pattern ia-admin étendu au double FROM).
+- **Vision systématique** : le processor `text-v1` joint le TEXTE ET
+  l'image de la 1ʳᵉ page (`pdftoppm -r 100`) à chaque analyse PDF/image —
+  le layout est décisif même sur PDF natifs (parité ged-am v2.1) ; scan
+  sans couche texte → analyse par l'image seule.
+- **Filet de lisibilité** : propositions vides + warning
+  `texte_insuffisant` UNIQUEMENT si ni texte ni image ; whitelist formats
+  image décodables par Ollama (png/jpeg/gif/bmp — tiff/webp retombent sur
+  le texte seul, review I-1).
+- **Chat multimodal** : `chat_json_v(system, user, images)` — champ
+  `images` base64 sur le message user, absent si vide (zéro breakage) ;
+  rejet 4xx de l'image → retry texte seul, 5xx/timeout → erreur sans
+  retry.
+- **GPU mode cible** : overlay `docker-compose.gpu.yml` (nvidia),
+  mémoire ollama 12g, `OLLAMA_KEEP_ALIVE=30m` ; CPU possible (lent).
+- **Contrat API inchangé** (`m2m_share.yaml` : 4 routes M2M — seule la
+  description du modèle est mise à jour) ; tests du payload multimodal
+  (`messages[1].images`) et du filet (fn pure `doit_appeler_llm`).
+- Vérification modèle réel : `ollama show docia-llm` → architecture
+  qwen2vl, Capabilities completion+vision ; classification « contrat » à
+  confidence 0.95 sur l'image seule d'un PDF natif.
+
 ## [0.3.3] - 29 novembre 2026
 
 ### 🩹 Retrait du header de page dupliqué (titre + identité user)
