@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use doc_ia::config::Config;
 use doc_ia::extraction::{first_page_image, run_extraction, ExtractionOutcome};
+use doc_ia::settings::RuntimeSettings;
 
 /// Dossier des fixtures committées (chemin de compilation = backend/).
 fn fixtures_dir() -> PathBuf {
@@ -28,6 +29,12 @@ fn fixtures_dir() -> PathBuf {
 /// Config DOCIA par défaut (from_map vide — même pattern que le harness).
 fn cfg() -> Config {
     Config::from_map(&BTreeMap::new())
+}
+
+/// Snapshot runtime par défaut (Task 4 : les signatures extraction lisent
+/// les réglages runtime, plus la Config boot).
+fn settings() -> RuntimeSettings {
+    RuntimeSettings::from_config(&cfg())
 }
 
 /// True si `tesseract` est résoluble sur le PATH du process de test
@@ -54,7 +61,7 @@ fn skip_sans_ocr(nom: &str) -> bool {
 #[tokio::test]
 async fn pdf_natif_extrait_le_texte() {
     let pdf = fixtures_dir().join("sample_native.pdf");
-    let out = run_extraction(&pdf, "application/pdf", &cfg())
+    let out = run_extraction(&pdf, "application/pdf", &settings())
         .await
         .expect("extraction PDF natif");
     let ExtractionOutcome::Text(texte) = out else {
@@ -86,7 +93,7 @@ async fn pdf_scan_declenche_ocr_et_retrouve_un_mot() {
         "fixture sans couche texte exigée, pdftotext a renvoyé : {direct:?}"
     );
 
-    let out = run_extraction(&pdf, "application/pdf", &cfg())
+    let out = run_extraction(&pdf, "application/pdf", &settings())
         .await
         .expect("extraction PDF scan");
     let ExtractionOutcome::Text(texte) = out else {
@@ -104,7 +111,7 @@ async fn image_png_ocr_directe() {
         return;
     }
     let png = fixtures_dir().join("photo.png");
-    let out = run_extraction(&png, "image/png", &cfg())
+    let out = run_extraction(&png, "image/png", &settings())
         .await
         .expect("extraction PNG");
     let ExtractionOutcome::Text(texte) = out else {
@@ -116,7 +123,7 @@ async fn image_png_ocr_directe() {
 #[tokio::test]
 async fn mime_non_supporte_est_skipped() {
     let docx = fixtures_dir().join("sample_native.pdf"); // contenu sans importance
-    let out = run_extraction(&docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", &cfg())
+    let out = run_extraction(&docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", &settings())
         .await
         .expect("mime non supporté : pas d'erreur");
     assert_eq!(
@@ -136,7 +143,7 @@ async fn image_jpeg_passe_par_ocr() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let jpg = tmp.path().join("photo.jpg");
     std::fs::copy(fixtures_dir().join("photo.png"), &jpg).expect("copie fixture");
-    let out = run_extraction(&jpg, "image/jpeg", &cfg())
+    let out = run_extraction(&jpg, "image/jpeg", &settings())
         .await
         .expect("extraction JPEG");
     assert!(
@@ -155,7 +162,7 @@ async fn troncature_respecte_frontiere_utf8() {
     map.insert("DOCIA_TEXT_MAX_BYTES".to_string(), "151".to_string());
     let cfg_tronc = Config::from_map(&map);
     let pdf = fixtures_dir().join("sample_native.pdf");
-    let out = run_extraction(&pdf, "application/pdf", &cfg_tronc)
+    let out = run_extraction(&pdf, "application/pdf", &RuntimeSettings::from_config(&cfg_tronc))
         .await
         .expect("extraction");
     let ExtractionOutcome::Text(texte) = out else {
@@ -183,7 +190,7 @@ fn run_extraction_blocking(path: &Path) -> String {
         .build()
         .expect("runtime")
         .block_on(async {
-            match run_extraction(path, "application/pdf", &cfg()).await {
+            match run_extraction(path, "application/pdf", &settings()).await {
                 Ok(ExtractionOutcome::Text(t)) => t,
                 other => panic!("Text attendu, obtenu {other:?}"),
             }
@@ -216,7 +223,7 @@ async fn first_page_image_reads_image_files_directly() {
     // tels quels (miroir ged-am : tesseract n'est pas requis ici).
     let path = fixtures_dir().join("photo.png");
     let attendu = std::fs::read(&path).expect("fixture photo.png");
-    let got = first_page_image(&path, "image/png", &cfg()).await;
+    let got = first_page_image(&path, "image/png", &settings()).await;
     assert_eq!(
         got,
         Some(("image/png".to_string(), attendu)),
@@ -230,7 +237,7 @@ async fn first_page_image_absent_file_is_none() {
     // gardera « texte insuffisant » comme filet final).
     let path = fixtures_dir().join("inexistant.pdf");
     assert_eq!(
-        first_page_image(&path, "application/pdf", &cfg()).await,
+        first_page_image(&path, "application/pdf", &settings()).await,
         None,
         "un fichier absent doit donner None, pas une erreur"
     );
@@ -244,7 +251,7 @@ async fn first_page_image_rasterizes_pdf() {
         return;
     }
     let path = fixtures_dir().join("sample_native.pdf");
-    let got = first_page_image(&path, "application/pdf", &cfg()).await;
+    let got = first_page_image(&path, "application/pdf", &settings()).await;
     let (mime, bytes) = got.expect("rasterisation attendue pour un PDF valide");
     assert_eq!(mime, "image/png", "le raster doit être servi en image/png");
     assert!(bytes.starts_with(b"\x89PNG"), "le raster doit être un PNG valide");
@@ -264,7 +271,7 @@ async fn first_page_image_refuses_formats_non_decodables_par_ollama() {
     let tiff = dir.path().join("page.tiff");
     std::fs::write(&tiff, [0x49, 0x49, 0x2A, 0x00, 1, 2, 3]).expect("écriture tiff");
     assert_eq!(
-        first_page_image(&tiff, "image/tiff", &cfg()).await,
+        first_page_image(&tiff, "image/tiff", &settings()).await,
         None,
         "image/tiff : octets bruts refusés (non décodable par Ollama)"
     );
@@ -272,7 +279,7 @@ async fn first_page_image_refuses_formats_non_decodables_par_ollama() {
     let webp = dir.path().join("page.webp");
     std::fs::write(&webp, b"RIFF\x00\x00\x00\x00WEBPVP8 ").expect("écriture webp");
     assert_eq!(
-        first_page_image(&webp, "image/webp", &cfg()).await,
+        first_page_image(&webp, "image/webp", &settings()).await,
         None,
         "image/webp : octets bruts refusés (support incertain)"
     );
@@ -281,13 +288,13 @@ async fn first_page_image_refuses_formats_non_decodables_par_ollama() {
     let png = dir.path().join("page.png");
     std::fs::write(&png, [0x89, 0x50, 0x4E, 0x47]).expect("écriture png");
     assert!(
-        first_page_image(&png, "image/png", &cfg()).await.is_some(),
+        first_page_image(&png, "image/png", &settings()).await.is_some(),
         "image/png : toujours passé"
     );
     let jpg = dir.path().join("page.jpg");
     std::fs::write(&jpg, [0xFF, 0xD8, 0xFF, 0xE0]).expect("écriture jpg");
     assert!(
-        first_page_image(&jpg, "image/jpeg", &cfg()).await.is_some(),
+        first_page_image(&jpg, "image/jpeg", &settings()).await.is_some(),
         "image/jpeg : toujours passé"
     );
 }

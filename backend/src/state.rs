@@ -19,12 +19,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
 use crate::config::Config;
+use crate::settings::RuntimeSettings;
 use crate::worker::Processor;
 
 /// État complet partagé par le worker et les routes métier (Task 8+).
@@ -48,7 +50,19 @@ pub struct AppState {
     pub processor: Arc<dyn Processor>,
     /// Analyses simultanées autorisées (défaut 1 en v1 CPU, spec §13) —
     /// un permis acquis par traitement, côté [`crate::worker::run_once`].
+    /// Ajusté à chaud par [`AppState::ajuster_concurrence`].
     pub semaphore: Arc<Semaphore>,
+    /// Snapshot des réglages runtime (Task 3, plan 2026-12-01-console-admin,
+    /// spec §5.2) — lecture : [`AppState::settings_snapshot`] (clone, JAMAIS
+    /// de guard maintenu across `.await`) ; écriture : PUT settings (Task 8)
+    /// et overrides DB ([`crate::settings::apply_db_overrides`]).
+    pub settings: RwLock<RuntimeSettings>,
+    /// Mode dégradé réglages (spec §5.2) : levé au boot si la lecture des
+    /// overrides DB a échoué (DB absente ou migration 110 pas encore
+    /// appliquée) — baissé par la réconciliation paresseuse
+    /// ([`crate::settings::reconcile_if_degraded`], tick du worker + GET
+    /// settings) dès qu'une lecture réussit.
+    pub settings_degraded: AtomicBool,
 }
 
 impl AppState {
@@ -65,10 +79,12 @@ impl AppState {
         let permits = cfg.docia_max_concurrent_analyses.max(1);
         Arc::new(AppState {
             socle,
-            cfg,
+            cfg: cfg.clone(),
             temp_paths: Mutex::new(HashMap::new()),
             processor,
             semaphore: Arc::new(Semaphore::new(permits)),
+            settings: RwLock::new(RuntimeSettings::from_config(&cfg)),
+            settings_degraded: AtomicBool::new(false),
         })
     }
 
@@ -76,5 +92,50 @@ impl AppState {
     /// routes n'accèdent jamais au socle que pour ça et la config).
     pub fn pool(&self) -> &PgPool {
         &self.socle.pool
+    }
+
+    /// Clone du snapshot courant des réglages runtime — LA façon de lire :
+    /// le guard n'est jamais maintenu across `.await` (règle de code,
+    /// spec §5.2 ; chaque tick/handler travaille sur SA copie).
+    pub fn settings_snapshot(&self) -> RuntimeSettings {
+        self.settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Remplace le snapshot (PUT settings / overrides DB — source de
+    /// vérité : la DB, cf. [`crate::settings::apply_db_overrides`]).
+    pub fn store_settings(&self, settings: RuntimeSettings) {
+        *self
+            .settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
+    }
+
+    /// Ajuste le permis de concurrence à chaud (spec §5.3) : croissance =
+    /// `add_permits(diff)` ; réduction = `forget_permits(diff)` (les permis
+    /// EN VOL ne sont pas révoqués — effectif quand les analyses en cours
+    /// finissent) ; plancher 1 (0 permis = worker bloqué pour toujours).
+    /// Auto-portant : met à jour la cible `docia_max_concurrent_analyses`
+    /// du snapshot (sinon le diff se recalcule toujours contre l'ancienne
+    /// cible — bug détecté par `ajuster_concurrence_croit_et_decroit`).
+    pub fn ajuster_concurrence(&self, nouvelle: usize) {
+        let mut snapshot = self.settings_snapshot();
+        let ancienne = snapshot.docia_max_concurrent_analyses.max(1);
+        let nouvelle = nouvelle.max(1);
+        if nouvelle > ancienne {
+            self.semaphore.add_permits(nouvelle - ancienne);
+        } else if nouvelle < ancienne {
+            self.semaphore.forget_permits(ancienne - nouvelle);
+        }
+        snapshot.docia_max_concurrent_analyses = nouvelle;
+        self.store_settings(snapshot);
+    }
+
+    /// Lève le flag « réglages dégradés » (appelé au boot avant la première
+    /// réconciliation : la lecture des overrides reste à faire).
+    pub fn marquer_settings_degrades(&self) {
+        self.settings_degraded.store(true, Ordering::Relaxed);
     }
 }

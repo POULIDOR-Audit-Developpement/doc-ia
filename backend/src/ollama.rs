@@ -60,6 +60,43 @@ impl fmt::Display for OllamaError {
 
 impl std::error::Error for OllamaError {}
 
+/// Options LLM d'un appel (snapshot runtime — Task 4, spec §5.3) : le
+/// modèle, le timeout et la température sont lus à chaque traitement.
+#[derive(Debug, Clone)]
+pub struct LlmOptions {
+    pub model: String,
+    pub timeout_secs: u64,
+    pub temperature: f64,
+}
+
+/// Modèle chargé en mémoire Ollama (sonde `/api/ps`, Task 8) : nom + VRAM
+/// occupée (octets) — l'onglet Moteur affiche le chargement réel du GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModel {
+    pub name: String,
+    pub size_vram: u64,
+}
+
+/// Parse le payload `/api/ps` d'Ollama (`{"models":[{"name","size_vram"}]}`)
+/// — fonction pure, unit-testable sans serveur. Champs absents/non numériques
+/// → entrée sautée (jamais de panic).
+pub fn parse_loaded(enveloppe: &Value) -> Vec<LoadedModel> {
+    enveloppe
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|modele| {
+                    let name = modele.get("name")?.as_str()?.to_string();
+                    let size_vram = modele.get("size_vram")?.as_u64()?;
+                    Some(LoadedModel { name, size_vram })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Client HTTP du service Ollama (réseau interne compose).
 #[derive(Debug, Clone)]
 pub struct OllamaClient {
@@ -94,21 +131,37 @@ impl OllamaClient {
     /// POST `/api/chat` en JSON forcé ; retourne le `message.content`
     /// du modèle PARSE en JSON (le contrat `format: "json"` d'Ollama
     /// garantit un contenu JSON — s'il ne l'est pas, c'est une erreur
-    /// gardée [`OllamaError::Reponse`], jamais une panic).
+    /// gardée [`OllamaError::Reponse`], jamais une panic). Options par
+    /// défaut dérivées du client (compat tests : modèle/timeout du boot,
+    /// température 0.1).
     pub async fn chat_json(&self, system: &str, user: &str) -> Result<Value, OllamaError> {
-        self.chat_json_v(system, user, &[]).await
+        self.chat_json_v(
+            system,
+            user,
+            &[],
+            &LlmOptions {
+                model: self.model.clone(),
+                timeout_secs: self.timeout.as_secs(),
+                temperature: 0.1,
+            },
+        )
+        .await
     }
 
     /// Chat multimodal (v0.4, design 2026-11-30-docia-branchement-ged
     /// §4.2) : `images` = base64 DÉJÀ ENCODÉS, portés par le message user
     /// (contrat `/api/chat` d'Ollama : champ `images` au niveau du
     /// message). Vide → champ ABSENT du payload (contrat texte seul
-    /// inchangé, zéro breakage des appels existants).
+    /// inchangé, zéro breakage des appels existants). `opts` = snapshot
+    /// runtime (Task 4, plan 2026-12-01-console-admin) : modèle, timeout
+    /// et température lus À CHAQUE appel (hot-reload) — plus de
+    /// température littérale 0.1 (ancien `ollama.rs` v0.4.1).
     pub async fn chat_json_v(
         &self,
         system: &str,
         user: &str,
         images: &[String],
+        opts: &LlmOptions,
     ) -> Result<Value, OllamaError> {
         let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
         let mut message_user = json!({"role": "user", "content": user});
@@ -116,7 +169,7 @@ impl OllamaClient {
             message_user["images"] = json!(images);
         }
         let corps = json!({
-            "model": self.model,
+            "model": opts.model,
             "messages": [
                 {"role": "system", "content": system},
                 message_user,
@@ -124,10 +177,10 @@ impl OllamaClient {
             // JSON forcé : sortie contrainte au schéma du prompt (spec §4.1).
             "stream": false,
             "format": "json",
-            "options": {"temperature": 0.1},
+            "options": {"temperature": opts.temperature},
         });
         let http = reqwest::Client::builder()
-            .timeout(self.timeout)
+            .timeout(Duration::from_secs(opts.timeout_secs))
             .build()
             .map_err(|err| OllamaError::Reseau(err.to_string()))?;
         let reponse = http
@@ -160,6 +213,37 @@ impl OllamaClient {
             })?;
         serde_json::from_str(contenu)
             .map_err(|err| OllamaError::Reponse(format!("contenu non-JSON : {err}")))
+    }
+
+    /// GET `/api/ps` — modèles CHARGÉS en mémoire Ollama + VRAM (Task 8,
+    /// plan 2026-12-01-console-admin, spec §5.4 onglet Moteur). Timeout
+    /// COURT de sondage (miroir [`Self::list_models`]) ; toute erreur
+    /// remonte en [`OllamaError`] : la route la traduit en `loaded: []`
+    /// (statut, jamais une erreur HTTP).
+    pub async fn list_loaded(&self) -> Result<Vec<LoadedModel>, OllamaError> {
+        const SONDAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let url = format!("{}/api/ps", self.base_url.trim_end_matches('/'));
+        let http = reqwest::Client::builder()
+            .timeout(SONDAGE_TIMEOUT)
+            .build()
+            .map_err(|err| OllamaError::Reseau(err.to_string()))?;
+        let reponse = http.get(&url).send().await.map_err(|err| {
+            if err.is_timeout() {
+                OllamaError::Delai
+            } else {
+                OllamaError::Reseau(err.to_string())
+            }
+        })?;
+        let statut = reponse.status();
+        if !statut.is_success() {
+            let corps = reponse.text().await.unwrap_or_default();
+            return Err(OllamaError::Statut(statut.as_u16(), corps));
+        }
+        let enveloppe: Value = reponse
+            .json()
+            .await
+            .map_err(|err| OllamaError::Reponse(err.to_string()))?;
+        Ok(parse_loaded(&enveloppe))
     }
 
     /// GET `/api/tags` — noms des modèles installés côté Ollama (route

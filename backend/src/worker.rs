@@ -41,6 +41,7 @@ use serde_json::{json, Value};
 use tracing::{debug, error, info, warn};
 
 use crate::extraction::truncate_text;
+use crate::settings::RuntimeSettings;
 use crate::state::AppState;
 use crate::types::{AnalysisResult, Profile};
 
@@ -97,11 +98,16 @@ impl fmt::Display for ProcessorError {
 /// pour `Arc<dyn Processor>` (même pattern que les traits socle M2M/outbox).
 #[async_trait]
 pub trait Processor: Send + Sync {
+    /// Traite une analyse. `settings` = SNAPSHOT runtime (clone possession
+    /// du worker, Task 4 plan 2026-12-01-console-admin) — aucun réglage
+    /// figé au boot ici : modèle, température, timeout, seuils OCR/vision
+    /// et prompt sont lus à CHAQUE traitement (hot-reload, spec §5.3).
     async fn process(
         &self,
         analysis_id: &str,
         profile: &Profile,
         temp_path: &Path,
+        settings: &RuntimeSettings,
     ) -> Result<ProcessorOutput, ProcessorError>;
 }
 
@@ -161,6 +167,9 @@ async fn worker_loop(state: Arc<AppState>, processor: Arc<dyn Processor>) {
     sweep_run(&state).await;
 
     loop {
+        // Réglages : réconciliation paresseuse si mode dégradé (no-op si le
+        // flag est bas — un simple AtomicBool check par tick, spec §5.2).
+        crate::settings::reconcile_if_degraded(&state).await;
         let _ = isolated(AssertUnwindSafe(run_once(
             &state,
             processor.clone(),
@@ -196,15 +205,23 @@ pub async fn reset_orphans(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
 // Claim + cycle unitaire
 // ---------------------------------------------------------------------------
 
-/// UN cycle de la boucle : claim d'UN job + traitement complet (succès,
-/// skip, abandon fichier absent, retry ou erreur définitive). Retourne
-/// true si un job a été traité. `pub` : run « manuel de la boucle » des
-/// tests (production : [`spawn`] seul).
+/// UN cycle de la boucle : réglages snapshot → pause éventuelle → claim
+/// d'UN job + traitement complet. Retourne true si un job a été traité.
+/// `pub` : run « manuel de la boucle » des tests (production : [`spawn`]
+/// seul).
 pub async fn run_once(state: &Arc<AppState>, processor: Arc<dyn Processor>) -> bool {
+    // Snapshot runtime en tête de tick (Task 4) — clone possédé, jamais de
+    // guard across `.await` ; la pause (`docia_worker_enabled=false`,
+    // pilotable en console) saute le claim : les jobs restent `pending`,
+    // le POST M2M reste accepté et se traitera à la reprise.
+    let settings = state.settings_snapshot();
+    if !settings.docia_worker_enabled {
+        return false;
+    }
     let Some((job_id, analysis_id, attempts)) = claim_job(state).await else {
         return false;
     };
-    process_job(state, processor, &job_id, &analysis_id, attempts).await;
+    process_job(state, processor, &job_id, &analysis_id, attempts, &settings).await;
     true
 }
 
@@ -256,6 +273,7 @@ async fn process_job(
     job_id: &str,
     analysis_id: &str,
     attempts: i32,
+    settings: &RuntimeSettings,
 ) {
     // 1. Lecture du chemin source — ruling D-③ : le claim CLONE l'entrée
     //    (PAS de retrait) ; la source survit ainsi aux attempts
@@ -316,8 +334,9 @@ async fn process_job(
         }
     };
 
-    // 4. Processeur — panic convertie en Other (jamais de traversée).
-    let outcome = AssertUnwindSafe(processor.process(analysis_id, &profile, &temp_path))
+    // 4. Processeur — panic convertie en Other (jamais de traversée). Le
+    //    snapshot runtime est passé tel quel (hot-reload, spec §5.3).
+    let outcome = AssertUnwindSafe(processor.process(analysis_id, &profile, &temp_path, settings))
         .catch_unwind()
         .await;
     let resultat = match outcome {
@@ -330,7 +349,9 @@ async fn process_job(
 
     // 5. Persistance selon l'issue du processeur (ruling 5).
     match resultat {
-        Ok(output) => persist_success(state, job_id, analysis_id, attempts, &output).await,
+        Ok(output) => {
+            persist_success(state, job_id, analysis_id, attempts, &output, settings).await
+        }
         Err(ProcessorError::Skipped(raison)) => {
             persist_skipped(state, job_id, analysis_id, &raison).await;
         }
@@ -347,9 +368,10 @@ async fn persist_success(
     analysis_id: &str,
     attempts: i32,
     output: &ProcessorOutput,
+    settings: &RuntimeSettings,
 ) {
     let mut result = serde_json::to_value(&output.result).unwrap_or_default();
-    result["text"] = json!(truncate_text(&output.text, state.cfg.docia_text_max_bytes));
+    result["text"] = json!(truncate_text(&output.text, settings.docia_text_max_bytes));
     let ecrit = sqlx::query(
         "UPDATE analyses SET status='done', result=$2, finished_at=NOW(), updated_at=NOW() \
          WHERE id = $1",
@@ -527,8 +549,10 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
 /// `finished_at IS NOT NULL` : une analyse finale jamais horodatée n'est
 /// JAMAIS purgée (conservatrice). Retourne le nombre d'analyses purgées.
 pub async fn sweep_retention(state: &Arc<AppState>) -> usize {
+    // Snapshot runtime : la rétention est pilotable à chaud (spec §5.2) —
+    // le sweep du jour applique la valeur du jour.
     let retention_days = state
-        .cfg
+        .settings_snapshot()
         .docia_result_retention_days
         .min(i32::MAX as u64) as i32;
     let critere =

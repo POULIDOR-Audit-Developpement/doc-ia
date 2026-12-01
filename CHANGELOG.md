@@ -1,5 +1,63 @@
 # Changelog - Doc IA
 
+## [0.5.0] - 1 décembre 2026
+
+### 🎛️ Console admin v0.5 — onglets, détail d'analyse, file de jobs, réglages à chaud
+
+**Pour les utilisateurs** : la console Doc IA passe de 2 cartes à une
+véritable console de pilotage à 4 onglets. On peut enfin voir ce que le
+service a répondu (classification, champs, confidences, texte extrait, cause
+des erreurs), suivre la file de traitement en temps réel, surveiller le
+moteur Ollama (modèles chargés, VRAM), et **régler le moteur sans
+redémarrer** : température, prompt système (avec remise à défaut),
+concurrence, rétention, OCR, taille max, modèle actif, pause/reprise du
+worker. Le reprocess est devenu honnête : il remplace vraiment les tâches en
+attente et refuse proprement (409) un travail déjà en cours.
+
+#### Console (frontend)
+- **Onglets ARIA** (Analyses | File de jobs | Moteur | Réglages), dark mode
+  automatique (tokens), drawer plein écran mobile, icônes Lucide.
+- **Analyses** : liste enrichie paginée (erreur/warning en colonne, durée,
+  appelant, recherche par préfixe d'id, 20/page) + **détail complet** au
+  clic (fini le 403 : profil de l'app appelante, classification +
+  alternates + confidences, champs extraits, texte) ; chips de comptes par
+  statut (source `/stats`).
+- **File de jobs** : états, tentatives (n/3), backoff, comptes —
+  rafraîchissement 5 s.
+- **Moteur** : modèle actif + changement sans redémarrage, modèles chargés
+  Ollama + VRAM (sonde `/api/ps`), pause/reprise du worker, santé socle.
+- **Réglages** : 15 clés pilotables à chaud, validation en bloc (une clé
+  invalide = tout refusé), badges source (défaut/env/DB) + traçabilité
+  (qui/quand), prompt éditable avec remise à défaut.
+- **Reprocess honnête** : actif seulement sur une analyse `pending` bloquée
+  (confirmation en deux temps), désactivé + expliqué ailleurs.
+
+#### Backend (Rust)
+- **Migration 110** : table `app_settings` (overrides JSONB) +
+  `analyses.requested_by` (sub du token service-account — traçabilité
+  appelant).
+- **`settings.rs`** : snapshot `RuntimeSettings` (15 clés, plages
+  validées), overrides DB best-effort + réconciliation paresseuse en mode
+  dégradé, ajustement du permis de concurrence à chaud (add/forget permits).
+- **Hot-reload** : worker (pause runtime, rétention du jour), processeur
+  (modèle, température, timeouts, seuils OCR/vision, prompt template),
+  POST (limite de taille — plafond dur axum ~500 Mo).
+- **Reprocess corrigé** : jobs `pending` REMPLACÉS + **409 `analyse_en_cours`**
+  sans écriture (v0.1 empilait les jobs — le second convergeait toujours
+  `fichier_source_introuvable`).
+- **8 routes console admin** (rôle app admin STRICT, contrat M2M intact) :
+  liste enrichie paginée, détail complet, jobs, stats, settings GET/PUT/
+  DELETE, engine (tags + sonde `/api/ps` avec VRAM) ; `/api/v1/models` lit
+  le snapshot (jamais un modèle mensonger après switch à chaud) ; les
+  erreurs console portent aussi `detail` (affichable par le hook socle).
+- **Prompt** : template éditable à placeholders `{categories}`/`{fields}`
+  (validation stricte) ; la garde anti-hallucination reste INCONTOURNABLE.
+
+#### Notes de migration
+- Aucune action requise : la migration 110 s'applique au démarrage ; les
+  défauts actuels (température 0.1, OCR `fra`, rétention 90 j…) restent
+  actifs tant qu'aucun réglage n'est modifié dans la console.
+
 ## [0.4.1] - 1 décembre 2026
 
 ### 🩹 Parse LLM tolérant — plus de résultats perdus silencieusement

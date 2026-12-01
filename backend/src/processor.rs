@@ -35,25 +35,36 @@ use base64::Engine as _;
 
 use crate::config::Config;
 use crate::extraction::{first_page_image, run_extraction, ExtractionOutcome};
-use crate::ollama::{parse_llm_json, OllamaClient, OllamaError};
+use crate::ollama::{parse_llm_json, LlmOptions, OllamaClient, OllamaError};
 use crate::prompt::build_prompt;
+use crate::settings::RuntimeSettings;
 use crate::types::{AnalysisResult, Profile};
 use crate::worker::{Processor, ProcessorError, ProcessorOutput};
 
 /// Processeur texte v0.1 (extraction poppler/tesseract + LLM Ollama JSON).
+/// Ne porte PLUS de config figée (Task 4, plan 2026-12-01-console-admin) :
+/// seul l'URL Ollama (choix de déploiement compose, env-only) est retenu à
+/// la construction — modèle, température, timeout, seuils et prompt sont
+/// lus du SNAPSHOT runtime passé à chaque `process` (hot-reload, spec
+/// §5.3). Le client HTTP reste construit par appel (déjà le cas v0.4.1,
+/// `chat_json_v`) : l'esprit du ruling 4 (aucun client lourd muté en vol)
+/// est préservé.
 #[derive(Debug, Clone)]
 pub struct TextV1 {
-    cfg: Config,
-    /// Client construit UNE SEULE FOIS à la construction (ruling 4).
+    /// Client construit UNE SEULE FOIS à la construction (ruling 4) — il
+    /// porte l'URL Ollama (env-only) ; modèle/timeout/température lui sont
+    /// passés PAR APPEL via [`LlmOptions`] (snapshot runtime).
     ollama: OllamaClient,
 }
 
 impl TextV1 {
     /// Construit le processeur + son client Ollama depuis la config
-    /// (`DOCIA_OLLAMA_URL`, `DOCIA_MODEL`, timeout `DOCIA_LLM_TIMEOUT_SECS`).
+    /// (`DOCIA_OLLAMA_URL` — env-only, spec §5.2 ; tout le reste est lu
+    /// du snapshot runtime à chaque `process`).
     pub fn new(cfg: Config) -> TextV1 {
-        let ollama = OllamaClient::from_cfg(&cfg);
-        TextV1 { cfg, ollama }
+        TextV1 {
+            ollama: OllamaClient::from_cfg(&cfg),
+        }
     }
 }
 
@@ -64,6 +75,7 @@ impl Processor for TextV1 {
         _analysis_id: &str,
         profile: &Profile,
         temp_path: &Path,
+        settings: &RuntimeSettings,
     ) -> Result<ProcessorOutput, ProcessorError> {
         // 1. Copie dans un TempDir dédié (purge automatique en fin de
         //    scope, y compris en erreur — spec §6.2 : le fichier source
@@ -83,7 +95,7 @@ impl Processor for TextV1 {
         //    extraction ; Skipped remonte tel quel (état final normal).
         let magique = lire_magic_bytes(&travail).await?;
         let mime = sniff_mime(&magique);
-        let texte = match run_extraction(&travail, mime, &self.cfg).await {
+        let texte = match run_extraction(&travail, mime, settings).await {
             Err(err) => {
                 return Err(ProcessorError::Other(format!("extraction impossible : {err}")));
             }
@@ -98,13 +110,13 @@ impl Processor for TextV1 {
         //    (PDF natif compris — le layout est décisif facture vs bulletin
         //    même avec du texte, miroir ged-am v2.1). Best-effort : None si
         //    la rasterisation échoue (le filet ci-dessous s'applique).
-        let image = first_page_image(&travail, mime, &self.cfg).await;
+        let image = first_page_image(&travail, mime, settings).await;
 
         // 4. Garde de lisibilité = FILET FINAL : sous le seuil ET aucune
         //    image disponible → propositions vides + warning, AUCUN appel
         //    LLM (jamais d'invention sur un document illisible). Une image
         //    présente donne le signal même sans texte (scans).
-        let texte_ok = texte.trim().chars().count() >= self.cfg.docia_min_text_chars;
+        let texte_ok = texte.trim().chars().count() >= settings.docia_min_text_chars;
         if !doit_appeler_llm(texte_ok, image.is_some()) {
             return Ok(ProcessorOutput {
                 result: AnalysisResult {
@@ -120,15 +132,20 @@ impl Processor for TextV1 {
         //    refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS
         //    texte seul (miroir ged-am `vision_chat`) ; 5xx/timeout → pas
         //    de retry (Other, retryable côté worker).
-        let (systeme, utilisateur) = build_prompt(profile, &texte);
+        let (systeme, utilisateur) = build_prompt(profile, &texte, settings);
         let images_b64: Vec<String> = image
             .as_ref()
             .map(|(_, bytes)| base64::engine::general_purpose::STANDARD.encode(bytes))
             .into_iter()
             .collect();
+        let options = LlmOptions {
+            model: settings.docia_model.clone(),
+            timeout_secs: settings.docia_llm_timeout_secs,
+            temperature: settings.docia_temperature,
+        };
         let valeur = match self
             .ollama
-            .chat_json_v(&systeme, &utilisateur, &images_b64)
+            .chat_json_v(&systeme, &utilisateur, &images_b64, &options)
             .await
         {
             Ok(valeur) => valeur,

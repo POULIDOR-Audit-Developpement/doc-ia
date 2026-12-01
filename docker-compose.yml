@@ -130,7 +130,13 @@ services:
       ollama:
         condition: service_started
     networks:
-      - app-network
+      app-network:
+        # Alias 'backend' : le proxy nginx (frontend) pointe http://backend:8000
+        # (nginx.conf). Remplace le `links: api:backend` legacy du frontend —
+        # compose v2 n'enregistre plus les links dans le DNS des réseaux
+        # user-defined à la recréation (atelier crash-loop, 01/12/2026).
+        aliases:
+          - backend
     # Permet de résoudre host.docker.internal vers l'IP de l'hôte
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -244,9 +250,8 @@ services:
       - api
     networks:
       - app-network
-    # Utiliser le nom 'backend' pour le proxy nginx (voir nginx-ssl.conf)
-    links:
-      - api:backend
+    # Résout 'backend' via l'ALIAS réseau du service api (links legacy
+    # ignorés par compose v2 sur réseau user-defined — 01/12/2026).
     restart: unless-stopped
     deploy:
       resources:

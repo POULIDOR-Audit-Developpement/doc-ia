@@ -63,6 +63,7 @@ impl Processor for StubProcessor {
         _analysis_id: &str,
         _profile: &Profile,
         _temp_path: &std::path::Path,
+        _settings: &doc_ia::settings::RuntimeSettings,
     ) -> Result<ProcessorOutput, ProcessorError> {
         match self.mode {
             StubMode::Succes => Ok(ProcessorOutput {
@@ -480,5 +481,43 @@ async fn purge_retention_supprime_les_vieilles_analyses_et_leurs_jobs() {
             .await
             .expect("lecture a-recent");
     assert!(recent.is_some(), "analyse récente conservée");
+    teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 (plan 2026-12-01-console-admin, spec §5.3) — le worker lit le
+// snapshot runtime : `docia_worker_enabled=false` = pause RUNTIME, aucun
+// claim (le job reste `pending`, source en place) ; reprise = convergence
+// normale. L'env DOCIA_WORKER_ENABLED reste l'interrupteur maître au boot.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn worker_lit_le_snapshot_courant() {
+    let Some(bench) = bench().await else { return };
+    insert_analysis(&bench.pool, "a-pause").await;
+    insert_job(&bench.pool, "j-pause", "a-pause").await;
+    backdate_job(&bench.pool, "j-pause").await;
+    register_source(&bench.state, "a-pause");
+
+    // PAUSE : le tick saute le claim — la source est pourtant en place,
+    // c'est bien la pause runtime qui décide, pas un fichier absent.
+    let mut pause = bench.state.settings_snapshot();
+    pause.docia_worker_enabled = false;
+    bench.state.store_settings(pause);
+    let traite = run_once(&bench.state, Arc::new(StubProcessor { mode: StubMode::Succes })).await;
+    assert!(!traite, "pause : aucun job traité");
+    let (state, _, _) = job_row(&bench.pool, "j-pause").await;
+    assert_eq!(state, "pending", "pause : le job n'est jamais claimé");
+
+    // REPRISE : le même job converge normalement.
+    let mut reprise = bench.state.settings_snapshot();
+    reprise.docia_worker_enabled = true;
+    bench.state.store_settings(reprise);
+    let traite = run_once(&bench.state, Arc::new(StubProcessor { mode: StubMode::Succes })).await;
+    assert!(traite, "reprise : le job est traité");
+    let (state, _, _) = job_row(&bench.pool, "j-pause").await;
+    assert_eq!(state, "done", "reprise : convergence normale");
+
+    bench.pool.close().await;
     teardown_db(&bench.db_name).await;
 }
