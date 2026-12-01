@@ -4,6 +4,8 @@ import { useAuth, useConfig } from '@poulidor/hub-socle'
 import { LoginPrompt, MessageBanner, MessageArchive } from '@poulidor/hub-socle'
 import Header from '@poulidor/hub-socle/components/Header.jsx'
 import AnalysesTab from './components/AnalysesTab'
+import JobsTab from './components/JobsTab'
+import EngineTab from './components/EngineTab'
 
 // Shell Doc IA — console admin à onglets (Task 9, plan
 // 2026-12-01-console-admin, spec §6.1, option A validée sur maquette).
@@ -19,10 +21,10 @@ import AnalysesTab from './components/AnalysesTab'
 
 const ONGLETS = [
   { id: 'analyses', label: 'Analyses', icone: ClipboardList, composant: AnalysesTab },
-  // Tasks 10-11 : les panneaux arrivent avec leurs commits — onglets
-  // affichés mais désactivés en attendant (jamais de panneau vide).
-  { id: 'jobs', label: 'File de jobs', icone: ListTree, composant: null },
-  { id: 'engine', label: 'Moteur', icone: Cpu, composant: null },
+  { id: 'jobs', label: 'File de jobs', icone: ListTree, composant: JobsTab },
+  { id: 'engine', label: 'Moteur', icone: Cpu, composant: EngineTab },
+  // Task 11 : le panneau Réglages arrive avec son commit — onglet affiché
+  // mais désactivé en attendant (jamais de panneau vide).
   { id: 'settings', label: 'Réglages', icone: Settings2, composant: null },
 ]
 
@@ -133,7 +135,7 @@ function App() {
                 tabIndex={0}
                 className="data-loading"
               >
-                Onglet en cours de livraison (Tasks 10-11 du plan console admin).
+                Onglet en cours de livraison (Task 11 du plan console admin).
               </div>
             )}
           </>
