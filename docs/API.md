@@ -54,7 +54,7 @@ Deux portes d'entrée, gates socle hub-client (401/403 byte-exact) :
 | GET | `/api/v1/admin/stats` | admin | Agrégats (comptes, 24 h, durée moy., taux d'erreur — v0.5) |
 | GET/PUT/DELETE | `/api/v1/admin/settings` | admin | Réglages runtime pilotables à chaud (v0.5) |
 | GET | `/api/v1/admin/engine` | admin | Vue moteur : tags, chargés + VRAM, worker (v0.5) |
-| GET | `/api/v1/admin/analyses` | **admin** (route interne, hors M2M) | Liste des 100 dernières analyses |
+| GET | `/api/v1/admin/analyses` | **admin** (route interne, hors M2M) | Liste console enrichie et paginée (`total`/`limit`/`offset`, diagnostics) |
 
 ---
 
@@ -156,7 +156,7 @@ Ré-analyse un document déjà soumis — **acte admin explicite** (spec §10).
 |---|---|---|
 | 202 | `{"id": "<uuid>", "status": "pending"}` | Jobs `pending` remplacés + reset + nouveau job |
 | 409 | `{"error": "analyse_en_cours", "detail": "analyse_en_cours"}` | Un job `running` existe (travail en vol) — **aucune écriture** |
-| 404 | `{"error": "Analyse introuvable"}` | Identifiant inconnu |
+| 404 | `{"error": "Analyse introuvable", "detail": "Analyse introuvable"}` | Identifiant inconnu |
 
 ⚠️ l'état terminal (`done`/`skipped`/`error`) reste non re-analysable : le
 fichier source est **purgé** (conservation source : option future) — le
@@ -214,7 +214,8 @@ La file interne devient visible (aucun endpoint ne lisait `jobs` en v0.1) :
 GET /api/v1/admin/jobs
 → 200 : {"items": [{"id", "analysis_id", "state": "pending|running|done|error",
                     "attempts", "next_attempt_at", "updated_at"}],
-         "counts": {"pending": 0, "running": 0, "done": 0, "error": 0}}
+         "counts": {"pending": 0, "running": 0, "done": 0, "error": 0},
+         "limit": 100}
 ```
 
 Lecture seule (100 derniers, `updated_at DESC`) — la resoumission passe par

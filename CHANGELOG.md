@@ -18,7 +18,7 @@ attente et refuse proprement (409) un travail déjà en cours.
 - **Onglets ARIA** (Analyses | File de jobs | Moteur | Réglages), dark mode
   automatique (tokens), drawer plein écran mobile, icônes Lucide.
 - **Analyses** : liste enrichie paginée (erreur/warning en colonne, durée,
-  appelant, recherche par préfixe d'id, 20/page) + **détail complet** au
+  appelant, recherche par préfixe d'id, paginée 50/page) + **détail complet** au
   clic (fini le 403 : profil de l'app appelante, classification +
   alternates + confidences, champs extraits, texte) ; chips de comptes par
   statut (source `/stats`).
