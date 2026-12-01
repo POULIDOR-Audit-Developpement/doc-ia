@@ -679,3 +679,81 @@ async fn detail_complet_sans_403() {
 
     common::teardown_db(&bench.db_name).await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 7 (spec §5.4) — file de jobs (états, tentatives, backoff) + stats
+// agrégées : le cœur asynchrone devient visible (aucun endpoint ne lisait
+// `jobs` en v0.1).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn jobs_shape_et_compteurs() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id_done = soumet_et_termine(&bench).await; // job `done`
+    let id_pending = soumet(&bench).await; // job `pending`
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    let req = request("GET", "/api/v1/admin/jobs", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["counts"]["pending"], 1);
+    assert_eq!(body["counts"]["done"], 1);
+    assert_eq!(body["counts"]["running"], 0);
+    assert_eq!(body["counts"]["error"], 0);
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "les deux jobs : {body}");
+    for champ in ["id", "analysis_id", "state", "attempts", "next_attempt_at", "updated_at"] {
+        assert!(items[0].get(champ).is_some(), "champ {champ} : {body}");
+    }
+    assert!(
+        items.iter().any(|j| j["analysis_id"] == id_done.as_str() && j["state"] == "done"),
+        "job done rattaché à son analyse : {body}"
+    );
+    assert!(
+        items.iter().any(|j| j["analysis_id"] == id_pending.as_str() && j["state"] == "pending"),
+        "job pending : {body}"
+    );
+
+    // Viewer refusé (route console admin strict).
+    let viewer = common::token_for(&bench.key, "bob", "viewer");
+    let req = request("GET", "/api/v1/admin/jobs", Some(&viewer), None);
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn stats_agregats() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let (_, _, _) = amorce_diagnostics(&bench).await; // 1 done + 1 error + 1 skipped
+    let _ = soumet(&bench).await; // + 1 pending
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    let req = request("GET", "/api/v1/admin/stats", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["counts"]["done"], 1);
+    assert_eq!(body["counts"]["error"], 1);
+    assert_eq!(body["counts"]["skipped"], 1);
+    assert_eq!(body["counts"]["pending"], 1);
+    assert_eq!(body["counts"]["running"], 0);
+    assert_eq!(body["last_24h"]["total"], 4, "toutes créées à l'instant");
+    assert_eq!(body["last_24h"]["done"], 1);
+    assert_eq!(body["last_24h"]["error"], 1);
+    assert!(body["avg_duration_secs"].is_number(), "{body}");
+    let rate = body["error_rate"].as_f64().expect("error_rate numérique");
+    assert!(
+        (rate - 1.0 / 3.0).abs() < 1e-9,
+        "1 erreur / 3 terminales : {rate}"
+    );
+    assert_eq!(body["queue_depth"], 3, "3 jobs pending (les analyses en erreur/skipped
+    // laissent leur job `pending` — seul le worker réel les converge)");
+    assert_eq!(body["retention_days"], 90, "défaut snapshot");
+
+    // Viewer refusé.
+    let viewer = common::token_for(&bench.key, "bob", "viewer");
+    let req = request("GET", "/api/v1/admin/stats", Some(&viewer), None);
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    common::teardown_db(&bench.db_name).await;
+}

@@ -64,6 +64,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let console = Router::new()
         .route("/api/v1/admin/analyses", get(admin_analyses))
         .route("/api/v1/admin/analyses/{id}", get(admin_analyse_detail))
+        .route("/api/v1/admin/jobs", get(admin_jobs))
+        .route("/api/v1/admin/stats", get(admin_stats))
         .route_layer(Extension(require_role(RoleLevel::ADMIN)));
     m2m.merge(console).with_state(state)
 }
@@ -354,6 +356,130 @@ async fn admin_analyses(
             .into_response()
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/v1/admin/jobs + /api/v1/admin/stats (Task 7, spec §5.4) — la
+// file asynchrone devient visible : aucun endpoint ne lisait `jobs` en
+// v0.1 (états, tentatives, backoff). Lecture seule : la resoumission passe
+// par reprocess (acte admin explicite, écrase le résultat).
+// ---------------------------------------------------------------------------
+
+/// GET /api/v1/admin/jobs — 100 derniers jobs (JOIN analyse implicite par
+/// `analysis_id`) + comptes par état.
+async fn admin_jobs(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+    let _ = guard;
+    let items = sqlx::query_as::<
+        _,
+        (String, String, String, i32, DateTime<Utc>, DateTime<Utc>),
+    >(
+        "SELECT id, analysis_id, state, attempts, next_attempt_at, updated_at \
+         FROM jobs ORDER BY updated_at DESC LIMIT 100",
+    )
+    .fetch_all(state.pool())
+    .await;
+    let items = match items {
+        Ok(items) => items,
+        Err(err) => {
+            error!("❌ Liste admin jobs : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+    };
+    let counts_rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT state, COUNT(*) FROM jobs GROUP BY state")
+            .fetch_all(state.pool())
+            .await
+            .unwrap_or_default();
+    let mut counts = serde_json::Map::new();
+    for etat in ["pending", "running", "done", "error"] {
+        let n = counts_rows
+            .iter()
+            .find(|(s, _)| s == etat)
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
+        counts.insert(etat.to_string(), json!(n));
+    }
+    Json(json!({
+        "items": items.into_iter().map(|(id, analysis_id, state_, attempts, next, updated)| json!({
+            "id": id,
+            "analysis_id": analysis_id,
+            "state": state_,
+            "attempts": attempts,
+            "next_attempt_at": next.to_rfc3339(),
+            "updated_at": updated.to_rfc3339(),
+        })).collect::<Vec<_>>(),
+        "counts": Value::Object(counts),
+    }))
+    .into_response()
+}
+
+/// GET /api/v1/admin/stats — agrégats console (Task 7, spec §5.4) :
+/// comptes par statut, fenêtre 24 h, durée moyenne, taux d'erreur
+/// (erreur / terminales), profondeur de file, rétention active (snapshot).
+async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+    let _ = guard;
+    let row = sqlx::query_as::<
+        _,
+        (i64, i64, i64, i64, i64, i64, i64, i64, Option<f64>),
+    >(
+        "SELECT \
+         COUNT(*) FILTER (WHERE status = 'pending'), \
+         COUNT(*) FILTER (WHERE status = 'running'), \
+         COUNT(*) FILTER (WHERE status = 'done'), \
+         COUNT(*) FILTER (WHERE status = 'skipped'), \
+         COUNT(*) FILTER (WHERE status = 'error'), \
+         COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours'), \
+         COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'done'), \
+         COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'error'), \
+         AVG(EXTRACT(EPOCH FROM (finished_at - created_at))) \
+           FILTER (WHERE status = 'done' AND finished_at IS NOT NULL)::float8 \
+         FROM analyses",
+    )
+    .fetch_one(state.pool())
+    .await;
+    let (p, r, d, s, e, h24_total, h24_done, h24_error, avg) = match row {
+        Ok(row) => row,
+        Err(err) => {
+            error!("❌ Stats admin : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+    };
+    let (queue,): (i64,) = match sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE state IN ('pending', 'running')",
+    )
+    .fetch_one(state.pool())
+    .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            error!("❌ Stats admin (file) : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+    };
+    let terminales = d + s + e;
+    let error_rate = if terminales > 0 {
+        e as f64 / terminales as f64
+    } else {
+        0.0
+    };
+    Json(json!({
+        "counts": {"pending": p, "running": r, "done": d, "skipped": s, "error": e},
+        "last_24h": {"total": h24_total, "done": h24_done, "error": h24_error},
+        "avg_duration_secs": avg.unwrap_or(0.0),
+        "error_rate": error_rate,
+        "queue_depth": queue,
+        "retention_days": state.settings_snapshot().docia_result_retention_days,
+    }))
+    .into_response()
 }
 
 /// GET /api/v1/admin/analyses/{id} — détail COMPLET console (Task 6, spec
