@@ -372,3 +372,107 @@ async fn reprocess_accessible_au_role_admin() {
     assert_eq!(body["status"], "pending");
     common::teardown_db(&bench.db_name).await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 5 (plan 2026-12-01-console-admin, spec §5.4) — reprocess corrigé :
+// les jobs `pending` antérieurs sont REMPLACÉS (v0.1 les empilait : à
+// concurrence 1, le job d'origine purgeait la source et le second
+// convergait `fichier_source_introuvable`) ; un travail EN VOL (`running`)
+// est refusé 409 sans aucune écriture (pas d'annulation propre possible).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reprocess_remplace_les_jobs_pending() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet(&bench).await; // reste `pending` (aucun worker réel)
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/reprocess"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body : {body}");
+
+    let (jobs,): (i64,) = sqlx::query_as("SELECT count(*) FROM jobs WHERE analysis_id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("count jobs");
+    assert_eq!(jobs, 1, "les jobs `pending` antérieurs sont remplacés, pas empilés");
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM jobs WHERE analysis_id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("state job");
+    assert_eq!(state, "pending", "le job de remplacement est claimable");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn reprocess_409_si_running_sans_ecriture() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet(&bench).await;
+    // Travail en vol simulé : job + analyse passés `running`.
+    sqlx::query("UPDATE jobs SET state='running' WHERE analysis_id = $1")
+        .bind(&id)
+        .execute(&bench.pool)
+        .await
+        .expect("job running");
+    sqlx::query("UPDATE analyses SET status='running' WHERE id = $1")
+        .bind(&id)
+        .execute(&bench.pool)
+        .await
+        .expect("analyse running");
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/reprocess"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body : {body}");
+    assert_eq!(body["error"], "analyse_en_cours");
+
+    // AUCUNE écriture : 1 job, toujours `running` ; analyse toujours running.
+    let (jobs,): (i64,) = sqlx::query_as("SELECT count(*) FROM jobs WHERE analysis_id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("count jobs");
+    assert_eq!(jobs, 1);
+    let (jstate,): (String,) = sqlx::query_as("SELECT state FROM jobs WHERE analysis_id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("state job");
+    assert_eq!(jstate, "running", "job en vol intact");
+    let (astatus,): (String,) = sqlx::query_as("SELECT status FROM analyses WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&bench.pool)
+        .await
+        .expect("status analyse");
+    assert_eq!(astatus, "running", "analyse intacte (pas de reset)");
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// POST M2M : le `sub` du token service-account est tracé en
+/// `analyses.requested_by` (console : colonne Appelant, spec §5.1) —
+/// shape de réponse POST inchangé (anti-objectif : contrat M2M intact).
+#[tokio::test]
+async fn post_persiste_requested_by() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet(&bench).await; // sub "ged-am"
+    let (requested_by,): (Option<String>,) =
+        sqlx::query_as("SELECT requested_by FROM analyses WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture requested_by");
+    assert_eq!(requested_by.as_deref(), Some("ged-am"), "sub du token tracé");
+    common::teardown_db(&bench.db_name).await;
+}

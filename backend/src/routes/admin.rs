@@ -159,8 +159,19 @@ async fn reprocess(
         Ok(Some(_)) => {}
     }
 
-    // 2. Reset + NOUVEAU job DANS LA MÊME TRANSACTION (jamais d'analyse
-    //    `pending` orpheline sans job — elle ne serait jamais réclamée).
+    // 2. Reprocess CORRIGÉ (Task 5, plan 2026-12-01-console-admin, spec
+    //    §5.4) — tout dans la MÊME TRANSACTION :
+    //    a) un travail EN VOL (`running`) → 409 SANS aucune écriture :
+    //       un job en vol n'est pas annulable proprement (pas de token
+    //       d'annulation) ; reset + nouveau job créeraient une course
+    //       perdue d'avance (le job en vol purgerait la source au
+    //       terminal, le nouveau convergerait `fichier_source_introuvable`) ;
+    //    b) les jobs `pending` jamais claimés sont REMPLACÉS (DELETE) :
+    //       v0.1 les empilait — à concurrence 1, le job d'origine était
+    //       claimé le premier, purgait la source, et le job empilé
+    //       convergeait en erreur. Un seul job frais reste, claimable ;
+    //    c) reset analyse + NOUVEAU job (jamais d'analyse `pending`
+    //       orpheline sans job — elle ne serait jamais réclamée).
     let job_id = uuid::Uuid::new_v4().to_string();
     let mut tx = match state.pool().begin().await {
         Ok(tx) => tx,
@@ -172,6 +183,37 @@ async fn reprocess(
             );
         }
     };
+    let (running,): (i64,) = match sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE analysis_id = $1 AND state = 'running'",
+    )
+    .bind(&analysis_id)
+    .fetch_one(&mut *tx)
+    .await
+    {
+        Ok(row) => row,
+        Err(err) => {
+            error!("❌ Reprocess {analysis_id} : lecture jobs en vol : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+    };
+    if running > 0 {
+        warn!("⛔ Reprocess {analysis_id} refusé : un travail est en vol (running)");
+        return erreur(StatusCode::CONFLICT, "analyse_en_cours");
+    }
+    if let Err(err) = sqlx::query("DELETE FROM jobs WHERE analysis_id = $1 AND state = 'pending'")
+        .bind(&analysis_id)
+        .execute(&mut *tx)
+        .await
+    {
+        error!("❌ Reprocess {analysis_id} : suppression jobs pending : {err}");
+        return erreur(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Opération impossible : {err}"),
+        );
+    }
     if let Err(err) = sqlx::query(
         "UPDATE analyses SET result=NULL, warnings='[]'::jsonb, error=NULL, \
          status='pending', finished_at=NULL, updated_at=NOW() WHERE id = $1",

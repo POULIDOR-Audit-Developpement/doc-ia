@@ -53,19 +53,21 @@ use crate::state::AppState;
 use crate::types::Profile;
 use crate::validation::validate_profile;
 
-/// Marge au-dessus de `DOCIA_MAX_FILE_BYTES` pour le CORPS total
-/// (boundaries multipart, en-têtes, champ profile). La limite MÉTIER du
-/// fichier (413) reste appliquée au fil des chunks par
-/// [`streamer_fichier`] : cette couche ne fait qu'empêcher la limite axum
-/// par défaut (2 Mo) de tronquer un upload légitime.
+/// Marge au-dessus de la limite MÉTIER pour le CORPS total (boundaries
+/// multipart, en-têtes, champ profile). Task 5 (plan 2026-12-01-console-
+/// admin, spec §5.3) : cette couche axum est posée au PLAFOND DUR (borne
+/// haute de la plage de validation) — elle ne fait qu'empêcher la limite
+/// axum par défaut de tronquer un upload légitime ; la limite MÉTIER
+/// effective (413) est appliquée au fil des chunks depuis le SNAPSHOT
+/// runtime : hausse comme baisse efficaces à chaud, dans les limites du
+/// plafond (au-delà : redéploiement, documenté dans l'UI Réglages).
 const MARGE_MULTIPART_BYTES: u64 = 1_048_576;
+/// Plafond dur de `DOCIA_MAX_FILE_BYTES` (500 Mo, borne haute du CATALOG).
+const PLAFOND_MAX_FILE_BYTES: u64 = 524_288_000;
 
 /// Routeur analyses — gating service-account sur les deux endpoints.
 pub fn router(state: Arc<AppState>) -> Router {
-    let limite_corps = state
-        .cfg
-        .docia_max_file_bytes
-        .saturating_add(MARGE_MULTIPART_BYTES);
+    let limite_corps = PLAFOND_MAX_FILE_BYTES.saturating_add(MARGE_MULTIPART_BYTES);
     Router::new()
         .route("/api/v1/analyses", post(create_analysis))
         .route("/api/v1/analyses/{id}", get(get_analysis))
@@ -211,12 +213,16 @@ fn parser_profil(raw: &str) -> Result<(Value, Profile), Response> {
 
 /// POST /api/v1/analyses — multipart `file` + `profile`, 202 async (le
 /// traitement est asynchrone par design : le résultat arrive via GET).
+/// Task 5 (plan 2026-12-01-console-admin) : la limite de taille est lue du
+/// SNAPSHOT runtime (hot-reload) et le `sub` du token service-account est
+/// tracé en `analyses.requested_by` (console : colonne Appelant).
 async fn create_analysis(
     State(state): State<Arc<AppState>>,
-    _guard: ServiceAccountGuard,
+    guard: ServiceAccountGuard,
     mut multipart: Multipart,
 ) -> Response {
-    let max = state.cfg.docia_max_file_bytes;
+    let max = state.settings_snapshot().docia_max_file_bytes;
+    let requested_by = guard.payload().sub.clone();
     let mut fichier: Option<PathBuf> = None;
     let mut profile_raw: Option<String> = None;
 
@@ -301,10 +307,11 @@ async fn create_analysis(
         }
     };
     if let Err(err) =
-        sqlx::query("INSERT INTO analyses (id, processor, profile) VALUES ($1, $2, $3::jsonb)")
+        sqlx::query("INSERT INTO analyses (id, processor, profile, requested_by) VALUES ($1, $2, $3::jsonb, $4)")
             .bind(&analysis_id)
             .bind(&state.cfg.docia_processor)
             .bind(&profile_value)
+            .bind(&requested_by)
             .execute(&mut *tx)
             .await
     {
