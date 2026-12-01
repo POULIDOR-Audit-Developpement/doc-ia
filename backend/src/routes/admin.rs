@@ -77,8 +77,16 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 /// Réponse d'erreur API v0.1 : `{ "error": <message> }` (shape Task 8).
+/// Fix UI (revue Task 11/plan 2026-12-01-console-admin) : le hook socle
+/// n'affiche que `body.detail` (convention FastAPI) — les réponses CONSOLE
+/// portent donc AUSSI `detail` (additif, mêmes valeurs). Le contrat M2M
+/// (`routes/analyses.rs`, son `{error}` pur + yaml) ne change PAS.
 fn erreur(status: StatusCode, message: impl std::fmt::Display) -> Response {
-    (status, Json(json!({ "error": message.to_string() }))).into_response()
+    (
+        status,
+        Json(json!({ "error": message.to_string(), "detail": message.to_string() })),
+    )
+        .into_response()
 }
 
 /// Console doc-ia (Task 11) : service account M2M (contrat m2m_share.yaml,
@@ -616,9 +624,20 @@ async fn admin_settings_put(
         }
     }
     if !details.is_empty() {
+        // Détail aplati pour le socle (`detail` lisible en hub-alert) + la
+        // carte par clé pour les consommateurs programmatiques.
+        let aplati = details
+            .iter()
+            .map(|(key, raison)| format!("{key} : {raison}"))
+            .collect::<Vec<_>>()
+            .join(" ; ");
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({"error": "réglages invalides", "details": Value::Object(details)})),
+            Json(json!({
+                "error": "réglages invalides",
+                "detail": format!("réglages invalides — {aplati}"),
+                "details": Value::Object(details),
+            })),
         )
             .into_response();
     }

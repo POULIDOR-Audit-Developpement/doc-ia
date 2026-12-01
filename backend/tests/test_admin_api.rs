@@ -960,3 +960,44 @@ async fn models_reflete_le_snapshot() {
     assert_eq!(body["active"], "docia-llm-v2", "snapshot, pas l'env boot");
     common::teardown_db(&bench.db_name).await;
 }
+
+/// Fix UI (revue Task 11) : le hook socle `useApiMutation/useApiQuery`
+/// n'affiche que `body.detail` (convention FastAPI) — les réponses d'erreur
+/// CONSOLE portent donc `detail` à côté de `error` (additif ; le contrat
+/// M2M, lui, reste `{error}` pur). Le 422 PUT aplatit ses `details` par clé.
+#[tokio::test]
+async fn erreurs_console_portent_detail_pour_le_socle() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    // 409 reprocess : le motif "analyse_en_cours" doit être affichable.
+    let id = soumet(&bench).await;
+    sqlx::query("UPDATE jobs SET state='running' WHERE analysis_id = $1")
+        .bind(&id)
+        .execute(&bench.pool)
+        .await
+        .expect("job running");
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/reprocess"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["detail"], "analyse_en_cours", "motif affichable par le socle");
+
+    // 422 PUT settings : détail aplati (motif par clé lisible en hub-alert).
+    let req = request(
+        "PUT",
+        "/api/v1/admin/settings",
+        Some(&admin),
+        Some(json!({"docia_temperature": 5.0})),
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("docia_temperature") && detail.contains("hors plage"), "{detail}");
+    common::teardown_db(&bench.db_name).await;
+}
