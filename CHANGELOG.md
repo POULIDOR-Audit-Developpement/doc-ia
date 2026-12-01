@@ -1,5 +1,26 @@
 # Changelog - Doc IA
 
+## [0.6.0] - 1er décembre 2026
+
+### ⚡ GPU RTX 3090 par défaut pour Ollama — analyses vision en secondes
+
+- La réservation GPU (driver nvidia, count all) passe de l'overlay
+  `docker-compose.gpu.yml` (« prêt, non actif », mode cible v0.4) au
+  compose principal : le GPU devient le mode de déploiement NORMAL —
+  `docker compose up` / `make up` simple, plus d'overlay à se rappeler.
+- Contexte : l'inférence vision du Qwen2.5-VL-7B en CPU pur (~6 tokens/s
+  sur un 3700X) dépassait systématiquement DOCIA_LLM_TIMEOUT_SECS=180 sur
+  les documents scannés (JSON long tronqué → « réponse illisible » →
+  échec ×3) — les extractions IA des apps clientes (ged-am) n'aboutissaient
+  jamais sur les scans.
+- Mesures (scan 1 page, FA2609) : 126-145 s CPU / 87 s GPU à froid
+  (chargement VRAM inclus) / 3 s GPU à chaud (OLLAMA_KEEP_ALIVE=30m).
+- `docker-compose.gpu.yml` supprimé (obsolète) ; README à jour.
+- **Prérequis hôte (changement)** : NVIDIA GPU + NVIDIA Container
+  Toolkit/CDI — vérifié sur la prod (CDI `nvidia.com/gpu=all`, 3090 24 Go).
+  Déploiement client sans GPU : rester ≤ 0.5.1 ou retirer le bloc
+  `reservations.devices` du service `ollama`.
+
 ## [0.5.1] - 1 décembre 2026
 
 ### 🧹 Mineurs de revue — console admin v0.5
