@@ -47,8 +47,13 @@ Deux portes d'entrée, gates socle hub-client (401/403 byte-exact) :
 | GET | `/api/health` | public | Sonde socle (`{"status":"healthy", …}`) |
 | POST | `/api/v1/analyses` | service | Soumet un document → 202 async |
 | GET | `/api/v1/analyses/{id}` | service | Consulte une analyse → 200/404 |
-| GET | `/api/v1/models` | service **ou** admin | Santé du modèle d'analyse |
-| POST | `/api/v1/analyses/{id}/reprocess` | service **ou** admin | Ré-analyse → 202 |
+| GET | `/api/v1/models` | service **ou** admin | Santé du modèle d'analyse (`active` = snapshot runtime, v0.5) |
+| POST | `/api/v1/analyses/{id}/reprocess` | service **ou** admin | Ré-analyse → 202 (remplace les jobs `pending` ; **409** si un travail est en vol, v0.5) |
+| GET | `/api/v1/admin/analyses/{id}` | admin | **Détail complet** d'une analyse (résultat, profil, diagnostics — v0.5) |
+| GET | `/api/v1/admin/jobs` | admin | File de jobs (états, tentatives, backoff — v0.5) |
+| GET | `/api/v1/admin/stats` | admin | Agrégats (comptes, 24 h, durée moy., taux d'erreur — v0.5) |
+| GET/PUT/DELETE | `/api/v1/admin/settings` | admin | Réglages runtime pilotables à chaud (v0.5) |
+| GET | `/api/v1/admin/engine` | admin | Vue moteur : tags, chargés + VRAM, worker (v0.5) |
 | GET | `/api/v1/admin/analyses` | **admin** (route interne, hors M2M) | Liste des 100 dernières analyses |
 
 ---
@@ -129,51 +134,148 @@ GET /api/v1/models
 {"active": "docia-llm", "installed": ["docia-llm:latest"], "ollama_ok": true}
 ```
 
-- `active` : modèle servi par la config (`DOCIA_MODEL`, défaut `docia-llm` =
-  Qwen3-1.7B Q4_K_M — **Apache 2.0**).
+- `active` : modèle réellement servi — **snapshot runtime** depuis v0.5 (un
+  changement de modèle dans la console Réglages est reflété immédiatement ;
+  en v0.4 la valeur venait de l'env boot `DOCIA_MODEL`).
 - `installed` : modèles visibles dans Ollama (`/api/tags`) ; `[]` si Ollama est
   injoignable (alors `ollama_ok:false`).
 
 ## POST /api/v1/analyses/{id}/reprocess
 
-Ré-analyse un document déjà soumis — **acte admin explicite** (spec §10) :
-reset `result=null`, `error=null`, `warnings=[]`, `status="pending"` +
-NOUVEAU job, atomiques (jamais d'analyse `pending` sans job frais).
+Ré-analyse un document déjà soumis — **acte admin explicite** (spec §10).
+**Sémantique v0.5 (correctif)** : dans la MÊME TRANSACTION,
+1. un travail **en vol** (`job running`) → **409** sans aucune écriture (un
+   job en vol n'est pas annulable proprement) ;
+2. les jobs `pending` antérieurs sont **remplacés** (DELETE) — v0.1 les
+   empilait : à concurrence 1, le job d'origine purgeait la source et le job
+   empilé convergeait `fichier_source_introuvable` ;
+3. reset `result=null`, `error=null`, `warnings=[]`, `status="pending"` +
+   NOUVEAU job (jamais d'analyse `pending` sans job frais).
 
 | Code | Corps | Quand |
 |---|---|---|
-| 202 | `{"id": "<uuid>", "status": "pending"}` | Reset + nouveau job créés |
+| 202 | `{"id": "<uuid>", "status": "pending"}` | Jobs `pending` remplacés + reset + nouveau job |
+| 409 | `{"error": "analyse_en_cours", "detail": "analyse_en_cours"}` | Un job `running` existe (travail en vol) — **aucune écriture** |
 | 404 | `{"error": "Analyse introuvable"}` | Identifiant inconnu |
 
-⚠️ v0.1 : le fichier source est **purgé dès l'état terminal** — un reprocess
-d'une analyse déjà terminale (`done`/`skipped`/`error`) converge donc vers
-`status:"error"`, `error:"fichier_source_introuvable"`. Le reprocess est
-pertinent pour une analyse non terminale (retry après un `running` bloqué) ;
-pour ré-analyser un document clos, re-poster un nouveau `POST /api/v1/analyses`
-avec le fichier.
+⚠️ l'état terminal (`done`/`skipped`/`error`) reste non re-analysable : le
+fichier source est **purgé** (conservation source : option future) — le
+reprocess est utile pour débloquer une analyse `pending` collée. La console
+désactive le bouton hors `pending` avec ces explications.
 
 ## GET /api/v1/admin/analyses (console)
 
-Liste des **100 dernières** analyses pour la console frontend — route INTERNE
-(hors contrat M2M, absente de `m2m_share.yaml`) : rôle app `admin` STRICT.
+Liste console **enrichie et paginée** (v0.5) — route INTERNE (hors contrat
+M2M) : rôle app `admin` STRICT.
 
 ```
-GET /api/v1/admin/analyses?status=done
+GET /api/v1/admin/analyses?status=done&limit=50&offset=0
 → 200 :
-[
-  {"id": "…", "status": "done", "processor": "text-v1",
-   "created_at": "2026-11-23T14:32:00.000000+00:00",
-   "finished_at": "2026-11-23T14:33:25.000000+00:00"}
-]
+{"items": [
+   {"id": "…", "status": "done", "processor": "text-v1",
+    "requested_by": "doc-ia.ged-am",
+    "created_at": "2026-11-23T14:32:00+00:00",
+    "updated_at": "2026-11-23T14:33:25+00:00",
+    "finished_at": "2026-11-23T14:33:25+00:00",
+    "duration_secs": 85.0, "error": null, "warning": null}
+ ], "total": 42, "limit": 50, "offset": 0}
 ```
 
-- Ordre `created_at DESC`, plafond 100 lignes (v0.1 — pas de pagination).
-- `?status=` optionnel (`pending|running|done|error|skipped`) : une valeur
-  inconnue matche strictement aucune ligne (liste vide, pas d'erreur).
-- Shape minimal volontaire : le détail complet d'une analyse reste l'affaire
-  de `GET /api/v1/analyses/{id}` (M2M).
-- 403 `{"detail": "Rôle insuffisant. Requis: admin, Actuel: <rôle>"}` sans
-  rôle admin ; 401 sans token.
+- Filtres : `?status=` (`pending|running|done|error|skipped`), `?q=` préfixe
+  d'id, `?requested_by=` appelant ; `limit` défaut 50 cap 100, `offset` — le
+  plafond dur « 100 dernières » de v0.1 disparaît (`total` absolu).
+- Diagnostics en colonne : `error` (cause d'échec), `warning` (premier
+  warning du résultat, ex. `texte_insuffisant`), `duration_secs` (SQL).
+- `requested_by` = `sub` du token service-account (v0.5, migration 110) ;
+  `null` pour l'existant.
+- 403/401 socle (rôle admin STRICT).
+
+## GET /api/v1/admin/analyses/{id} (console, v0.5)
+
+Le **détail complet** — lève le 403 de v0.1 : un admin humain peut enfin lire
+ce que le service a répondu à une app (le GET M2M
+`/api/v1/analyses/{id}` reste gated service-account, inchangé).
+
+```
+GET /api/v1/admin/analyses/{id}
+→ 200 : {"id","status","processor","requested_by",
+         "profile":{...taxonomie de l'app appelante...},
+         "result":{"classification":[...],"fields":{...},"warnings":[...],"text":"..."},
+         "warnings":[...],"error":null,"created_at","updated_at","finished_at",
+         "duration_secs"}
+| 404 {"error": "Analyse introuvable"}
+```
+
+## GET /api/v1/admin/jobs (console, v0.5)
+
+La file interne devient visible (aucun endpoint ne lisait `jobs` en v0.1) :
+
+```
+GET /api/v1/admin/jobs
+→ 200 : {"items": [{"id", "analysis_id", "state": "pending|running|done|error",
+                    "attempts", "next_attempt_at", "updated_at"}],
+         "counts": {"pending": 0, "running": 0, "done": 0, "error": 0}}
+```
+
+Lecture seule (100 derniers, `updated_at DESC`) — la resoumission passe par
+reprocess.
+
+## GET /api/v1/admin/stats (console, v0.5)
+
+```
+GET /api/v1/admin/stats
+→ 200 : {"counts": {"pending","running","done","skipped","error"},
+         "last_24h": {"total","done","error"},
+         "avg_duration_secs", "error_rate",  // erreur / analyses terminales
+         "queue_depth",                      // jobs pending+running
+         "retention_days"}                   // valeur active du snapshot
+```
+
+## GET/PUT/DELETE /api/v1/admin/settings (console, v0.5)
+
+**Réglages runtime pilotables à chaud** — overrides DB au-dessus des défauts
+env (table `app_settings`, migration 110), appliqués SANS redémarrage
+(snapshot mémoire rechargé, worker/processeur lisent à chaque traitement).
+
+```
+GET /api/v1/admin/settings
+→ 200 : {"settings": {"<key>": {"value", "source": "default|env|db",
+                                 "label", "updated_by?", "updated_at?"}},
+         "defaults": {"<key>": <défaut>}}
+
+PUT  /api/v1/admin/settings  body {"<key>": <value>, ...}
+→ 200 {"updated": [keys]}
+| 422 {"error": "réglages invalides", "detail": "…", "details": {"<key>": raison}}
+
+DELETE /api/v1/admin/settings/{key}
+→ 200 {"reset": [key]}   // retour au défaut env
+| 422 {"error": "clé non pilotable : …"}
+```
+
+Clés pilotables (plages validées, toute clé invalide = **PUT refusé en bloc**,
+aucune écriture) : `docia_max_concurrent_analyses` (1-8),
+`docia_worker_enabled` (pause/reprise runtime), `docia_model`,
+`docia_temperature` (0-1), `docia_llm_timeout_secs` (10-900),
+`docia_prompt_system` (template **à placeholders `{categories}`/`{fields}`
+obligatoires**, ≤ 10 000 car. — la garde anti-hallucination reste active),
+`docia_ocr_lang`, `docia_ocr_dpi` (72-600), `docia_vision_dpi` (72-300),
+`docia_scan_threshold_chars` (0-2000), `docia_text_page_timeout_secs` (5-120),
+`docia_min_text_chars`, `docia_text_max_bytes`, `docia_max_file_bytes`
+(1-500 Mo ; plafond dur compose ~500 Mo : au-delà, redéploiement),
+`docia_result_retention_days` (1-3650). Env-only : `DOCIA_OLLAMA_URL`,
+`DOCIA_PROCESSOR`.
+
+## GET /api/v1/admin/engine (console, v0.5)
+
+```
+GET /api/v1/admin/engine
+→ 200 : {"active", "installed": [noms],
+         "loaded": [{"name", "size_vram"}],   // sonde Ollama /api/ps
+         "ollama_ok": true, "worker_enabled": true}
+```
+
+Toute erreur Ollama → `installed:[]`/`loaded:[]` + `ollama_ok:false` (STATUT,
+jamais une erreur HTTP — même philosophie que la sonde v0.1).
 
 ---
 
@@ -198,13 +300,14 @@ Deux shapes, parité socle :
 | Shape | Émetteur | Exemples |
 |---|---|---|
 | `{"detail": "…"}` (+ `WWW-Authenticate: Bearer` sur 401) | auth socle hub-client | 401 `Token d'authentification requis` / `Token expiré` ; 403 `Accès réservé aux service accounts` / `Rôle insuffisant. Requis: admin, Actuel: user` |
-| `{"error": "…"}` | métier doc-ia | 404 `Analyse introuvable` ; 413 fichier trop volumineux ; 422 champs/profile invalides ; 500 `Opération impossible : …` |
+| `{"error": "…"}` | métier doc-ia **M2M** | 404 `Analyse introuvable` ; 413 fichier trop volumineux ; 422 champs/profile invalides ; 500 `Opération impossible : …` |
+| `{"error": "…", "detail": "…"}` | métier doc-ia **console** (v0.5) | mêmes messages + `detail` identique : le hook socle frontend n'affiche que `detail` (convention FastAPI). Le 422 PUT settings ajoute `details` par clé |
 
 ## Limites & quotas
 
 | Limite | Config | Défaut |
 |---|---|---|
-| Taille max du fichier soumis | `DOCIA_MAX_FILE_BYTES` | 52 428 800 (50 Mo) → 413 |
+| Taille max du fichier soumis | `DOCIA_MAX_FILE_BYTES` | 52 428 800 (50 Mo) → 413 — **pilotable à chaud** (v0.5, plafond dur ~500 Mo) |
 | Texte extrait envoyé au LLM / stocké | `DOCIA_TEXT_MAX_BYTES` | 2 097 152 (2 Mo) |
 | Garde de lisibilité | `DOCIA_MIN_TEXT_CHARS` | 200 |
 | Analyses simultanées | `DOCIA_MAX_CONCURRENT_ANALYSES` | 1 (CPU) |
