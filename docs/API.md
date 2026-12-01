@@ -1,6 +1,6 @@
 # 📚 API doc-ia — contrat v0.1
 
-![Version](https://img.shields.io/badge/version-0.4.1-blue)
+![Version](https://img.shields.io/badge/version-0.5.0-blue)
 Service d'intelligence documentaire du parc POULIDOR : classification documentaire
 et suggestions de rangement, 100 % auto-hébergé. Licence applicative
 **AGPL-3.0-or-later** ; modèle d'analyse **Qwen3-1.7B** (Q4_K_M, unsloth) —
