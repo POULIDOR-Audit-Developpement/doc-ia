@@ -104,7 +104,11 @@ export default function JobsTab() {
                     </td>
                     {/* Backoff : attempts × 10 s — null si état terminal ou
                         job en vol (pas de re-planification prévue). */}
-                    <td className="data-date">{formatDateTime(job.next_attempt_at)}</td>
+                    <td className="data-date">
+                      {["done", "error"].includes(job.state)
+                        ? "—"
+                        : formatDateTime(job.next_attempt_at)}
+                    </td>
                     <td className="data-date">{formatDateTime(job.updated_at)}</td>
                   </tr>
                 )

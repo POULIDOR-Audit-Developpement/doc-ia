@@ -333,7 +333,7 @@ export default function SettingsTab() {
             Le serveur a refusé l&apos;enregistrement ({enregistrer.error.message}).
             La validation est en bloc : aucune clé n&apos;a été écrite. Corrigez les
             valeurs signalées puis réessayez — le motif précis par clé figure
-            dans les journaux de l&apos;API.
+            — le motif précis figure dans le message d&apos;erreur ci-dessus.
           </div>
         </div>
       )}
