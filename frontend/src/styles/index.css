@@ -182,6 +182,33 @@
   color: var(--hub-color-accent);
 }
 
+/* ============ Drawer de détail d'analyse (Task 9, spec §6.2) ============ */
+/* Le SEUL nouveau pattern CSS de la console : panneau latéral fixe à
+   droite, apparition sèche (aucune animation — char performance),
+   tokens --hub-* uniquement (dark mode automatique). ≤ 768 px
+   (breakpoint du header) : le drawer passe en plein écran. */
+
+.docia-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(560px, 92vw);
+  background: var(--hub-color-surface);
+  border-left: 1px solid var(--hub-color-border);
+  box-shadow: var(--shadow-hub-raised);
+  z-index: var(--hub-z-overlay);
+  overflow-y: auto;
+  padding: var(--hub-space-4);
+}
+
+@media (max-width: 768px) {
+  .docia-drawer {
+    width: 100%;
+    border-left: none;
+  }
+}
+
 /* Mobile : les groupes du header s'empilent au lieu de déborder
    horizontalement (le flex space-between compressait les libellés). */
 @media (max-width: 768px) {
