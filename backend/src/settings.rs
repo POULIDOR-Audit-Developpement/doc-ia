@@ -268,7 +268,12 @@ pub async fn delete_setting(pool: &sqlx::PgPool, key: &str) -> Result<(), sqlx::
 /// — aucune dérive incrémentale). Retourne le nombre d'overrides appliqués.
 /// Une row illisible/hors plage (ne doit pas arriver : le PUT valide) est
 /// sautée avec un log warn — jamais de blocage du moteur.
+/// Ruling Task 8 : l'ajustement du SEMAPHORE est fait ICI (diff contre
+/// l'ANCIENNE cible du snapshot, la seule qui reflète les permis actuels) —
+/// au boot ancien==nouveau (diff nul), au PUT le diff est exact, et aucun
+/// appelant ne peut oublier l'ajustement.
 pub async fn apply_db_overrides(state: &Arc<crate::state::AppState>) -> Result<usize, sqlx::Error> {
+    let ancien = state.settings_snapshot();
     let rows: Vec<(String, Value)> =
         sqlx::query_as("SELECT key, value FROM app_settings ORDER BY key")
             .fetch_all(state.pool())
@@ -282,6 +287,18 @@ pub async fn apply_db_overrides(state: &Arc<crate::state::AppState>) -> Result<u
                 "⚠️ Override DB ignoré ({key}) : {err} — le défaut boot s'applique"
             ),
         }
+    }
+    let ancienne_cible = ancien.docia_max_concurrent_analyses.max(1);
+    let nouvelle_cible = snapshot.docia_max_concurrent_analyses.max(1);
+    if nouvelle_cible > ancienne_cible {
+        state.semaphore.add_permits(nouvelle_cible - ancienne_cible);
+    } else if nouvelle_cible < ancienne_cible {
+        state.semaphore.forget_permits(ancienne_cible - nouvelle_cible);
+    }
+    if nouvelle_cible != ancienne_cible {
+        tracing::info!(
+            "⚙️ Concurrence : {ancienne_cible} → {nouvelle_cible} analyse(s) simultanée(s)"
+        );
     }
     state.store_settings(snapshot);
     Ok(appliques)

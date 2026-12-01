@@ -757,3 +757,206 @@ async fn stats_agregats() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     common::teardown_db(&bench.db_name).await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 8 (spec §5.4) — Réglages vivants : GET (sources + labels), PUT
+// (validation EN BLOC — une clé invalide = tout refusé, aucune écriture),
+// DELETE (remise au défaut), engine (tags + sonde /api/ps), models M2M
+// lit le snapshot (jamais un modèle mensonger après switch à chaud).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn settings_get_shape_sources() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request("GET", "/api/v1/admin/settings", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let temperature = &body["settings"]["docia_temperature"];
+    assert_eq!(temperature["value"], 0.1, "défaut code : {body}");
+    assert_eq!(temperature["source"], "default");
+    assert!(
+        temperature["label"].as_str().unwrap_or_default().contains("Température"),
+        "label du CATALOG exposé (UI Réglages) : {body}"
+    );
+    assert_eq!(body["defaults"]["docia_temperature"], 0.1);
+    // Une clé env explicite ≠ défaut code → source "env".
+    // (bench test_config ne surcharge pas les réglages runtime : ici on
+    // prouve juste "default" + la structure complète des 15 clés.)
+    assert_eq!(body["settings"].as_object().unwrap().len(), 15);
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn settings_put_refuse_en_bloc() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    // Une clé valide + une hors plage : TOUT le PUT est refusé (422),
+    // aucune écriture, snapshot inchangé.
+    let req = request(
+        "PUT",
+        "/api/v1/admin/settings",
+        Some(&admin),
+        Some(json!({
+            "docia_temperature": 0.5,
+            "docia_max_concurrent_analyses": 99
+        })),
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body : {body}");
+    let details = body["details"]["docia_max_concurrent_analyses"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(details.contains("hors plage"), "détail par clé : {body}");
+    let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM app_settings")
+        .fetch_one(&bench.pool)
+        .await
+        .expect("count rows");
+    assert_eq!(rows, 0, "aucune écriture sur refus");
+    assert!(
+        (bench.state.settings_snapshot().docia_temperature - 0.1).abs() < 1e-9,
+        "snapshot inchangé sur refus"
+    );
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn settings_put_applique_a_chaud() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request(
+        "PUT",
+        "/api/v1/admin/settings",
+        Some(&admin),
+        Some(json!({"docia_temperature": 0.4})),
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["updated"], json!(["docia_temperature"]));
+    // DB tracée + snapshot à chaud.
+    let (row, updated_by): (Value, String) =
+        sqlx::query_as("SELECT value, updated_by FROM app_settings WHERE key = 'docia_temperature'")
+            .fetch_one(&bench.pool)
+            .await
+            .expect("row DB");
+    assert_eq!(row, json!(0.4));
+    assert_eq!(updated_by, "admin-console");
+    assert_eq!(
+        bench.state.settings_snapshot().docia_temperature, 0.4,
+        "snapshot rechargé à chaud"
+    );
+    // GET : source passe à "db" avec la traçabilité.
+    let req = request("GET", "/api/v1/admin/settings", Some(&admin), None);
+    let (_, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(body["settings"]["docia_temperature"]["source"], "db");
+    assert_eq!(body["settings"]["docia_temperature"]["updated_by"], "admin-console");
+    common::teardown_db(&bench.db_name).await;
+}
+
+#[tokio::test]
+async fn settings_delete_retourne_au_defaut() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request(
+        "PUT",
+        "/api/v1/admin/settings",
+        Some(&admin),
+        Some(json!({"docia_temperature": 0.7})),
+    );
+    assert_eq!(serve(bench.router.clone(), req).await.0, StatusCode::OK);
+
+    let req = request(
+        "DELETE",
+        "/api/v1/admin/settings/docia_temperature",
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["reset"], json!(["docia_temperature"]));
+    assert!(
+        (bench.state.settings_snapshot().docia_temperature - 0.1).abs() < 1e-9,
+        "défaut rétabli à chaud"
+    );
+    // Clé inconnue → 422.
+    let req = request(
+        "DELETE",
+        "/api/v1/admin/settings/cle_inconnue",
+        Some(&admin),
+        None,
+    );
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// Engine : tags installés + sonde /api/ps (modèles chargés + VRAM) +
+/// état worker — le wiremock du bench sert déjà JWKS/M2M ; on y monte
+/// /api/tags et /api/ps (DOCIA_OLLAMA_URL pointe dessus).
+#[tokio::test]
+async fn engine_tags_et_ps_avec_worker() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    // Serveur OLLAMA dédié (pattern du test /api/v1/models : DOCIA_OLLAMA_URL
+    // pointe dessus via les extras du bench).
+    let ollama = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "docia-llm:latest"}, {"name": "qwen3:1.7b"}]
+        })))
+        .mount(&ollama)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "docia-llm:latest", "size": 6442450944u64, "size_vram": 5368709120u64}]
+        })))
+        .mount(&ollama)
+        .await;
+    let Some(bench) = bench_api(
+        &[("DOCIA_OLLAMA_URL", &ollama.uri())],
+        Arc::new(StubProcessor),
+    )
+    .await
+    else {
+        return;
+    };
+
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request("GET", "/api/v1/admin/engine", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["active"], "docia-llm");
+    assert_eq!(body["ollama_ok"], true);
+    assert_eq!(body["installed"].as_array().unwrap().len(), 2);
+    let loaded = body["loaded"].as_array().expect("loaded");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0]["name"], "docia-llm:latest");
+    assert_eq!(loaded[0]["size_vram"], 5368709120u64);
+    assert_eq!(body["worker_enabled"], true);
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// La route M2M `/api/v1/models` reflète le SNAPSHOT après un switch à
+/// chaud (sinon ged-am lirait un modèle mensonger) — shape inchangé.
+#[tokio::test]
+async fn models_reflete_le_snapshot() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request(
+        "PUT",
+        "/api/v1/admin/settings",
+        Some(&admin),
+        Some(json!({"docia_model": "docia-llm-v2"})),
+    );
+    assert_eq!(serve(bench.router.clone(), req).await.0, StatusCode::OK);
+
+    let service = service_token_for(&bench.key, "ged-am");
+    let req = request("GET", "/api/v1/models", Some(&service), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["active"], "docia-llm-v2", "snapshot, pas l'env boot");
+    common::teardown_db(&bench.db_name).await;
+}

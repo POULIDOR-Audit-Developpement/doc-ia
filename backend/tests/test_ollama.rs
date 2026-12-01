@@ -417,3 +417,24 @@ fn opts() -> LlmOptions {
         temperature: 0.1,
     }
 }
+
+/// Task 8 — parse_loaded : payload /api/ps → modèles chargés (name +
+/// size_vram), entrées illisibles sautées, payload vide → Vec vide
+/// (jamais de panic).
+#[test]
+fn parse_loaded_lit_ps() {
+    use doc_ia::ollama::parse_loaded;
+    let enveloppe = json!({
+        "models": [
+            {"name": "docia-llm:latest", "size": 6442450944u64, "size_vram": 5368709120u64},
+            {"name": "sans-vram"},
+            {"name": 42, "size_vram": 1u64},
+        ]
+    });
+    let loaded = parse_loaded(&enveloppe);
+    assert_eq!(loaded.len(), 1, "seules les entrées complètes passent");
+    assert_eq!(loaded[0].name, "docia-llm:latest");
+    assert_eq!(loaded[0].size_vram, 5368709120);
+    assert!(parse_loaded(&json!({})).is_empty(), "payload sans models");
+    assert!(parse_loaded(&json!({"models": []})).is_empty());
+}

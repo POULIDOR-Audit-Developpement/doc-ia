@@ -69,6 +69,34 @@ pub struct LlmOptions {
     pub temperature: f64,
 }
 
+/// Modèle chargé en mémoire Ollama (sonde `/api/ps`, Task 8) : nom + VRAM
+/// occupée (octets) — l'onglet Moteur affiche le chargement réel du GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModel {
+    pub name: String,
+    pub size_vram: u64,
+}
+
+/// Parse le payload `/api/ps` d'Ollama (`{"models":[{"name","size_vram"}]}`)
+/// — fonction pure, unit-testable sans serveur. Champs absents/non numériques
+/// → entrée sautée (jamais de panic).
+pub fn parse_loaded(enveloppe: &Value) -> Vec<LoadedModel> {
+    enveloppe
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|modele| {
+                    let name = modele.get("name")?.as_str()?.to_string();
+                    let size_vram = modele.get("size_vram")?.as_u64()?;
+                    Some(LoadedModel { name, size_vram })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Client HTTP du service Ollama (réseau interne compose).
 #[derive(Debug, Clone)]
 pub struct OllamaClient {
@@ -185,6 +213,37 @@ impl OllamaClient {
             })?;
         serde_json::from_str(contenu)
             .map_err(|err| OllamaError::Reponse(format!("contenu non-JSON : {err}")))
+    }
+
+    /// GET `/api/ps` — modèles CHARGÉS en mémoire Ollama + VRAM (Task 8,
+    /// plan 2026-12-01-console-admin, spec §5.4 onglet Moteur). Timeout
+    /// COURT de sondage (miroir [`Self::list_models`]) ; toute erreur
+    /// remonte en [`OllamaError`] : la route la traduit en `loaded: []`
+    /// (statut, jamais une erreur HTTP).
+    pub async fn list_loaded(&self) -> Result<Vec<LoadedModel>, OllamaError> {
+        const SONDAGE_TIMEOUT: Duration = Duration::from_secs(5);
+        let url = format!("{}/api/ps", self.base_url.trim_end_matches('/'));
+        let http = reqwest::Client::builder()
+            .timeout(SONDAGE_TIMEOUT)
+            .build()
+            .map_err(|err| OllamaError::Reseau(err.to_string()))?;
+        let reponse = http.get(&url).send().await.map_err(|err| {
+            if err.is_timeout() {
+                OllamaError::Delai
+            } else {
+                OllamaError::Reseau(err.to_string())
+            }
+        })?;
+        let statut = reponse.status();
+        if !statut.is_success() {
+            let corps = reponse.text().await.unwrap_or_default();
+            return Err(OllamaError::Statut(statut.as_u16(), corps));
+        }
+        let enveloppe: Value = reponse
+            .json()
+            .await
+            .map_err(|err| OllamaError::Reponse(err.to_string()))?;
+        Ok(parse_loaded(&enveloppe))
     }
 
     /// GET `/api/tags` — noms des modèles installés côté Ollama (route

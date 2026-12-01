@@ -35,7 +35,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -66,6 +66,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/admin/analyses/{id}", get(admin_analyse_detail))
         .route("/api/v1/admin/jobs", get(admin_jobs))
         .route("/api/v1/admin/stats", get(admin_stats))
+        .route(
+            "/api/v1/admin/settings",
+            get(admin_settings_get).put(admin_settings_put),
+        )
+        .route("/api/v1/admin/settings/{key}", delete(admin_settings_delete))
+        .route("/api/v1/admin/engine", get(admin_engine))
         .route_layer(Extension(require_role(RoleLevel::ADMIN)));
     m2m.merge(console).with_state(state)
 }
@@ -113,10 +119,14 @@ async fn models(State(state): State<Arc<AppState>>, user: HubUser) -> Response {
     if !autorise_console(&user.user, app_slug) {
         return refus_console(&user.user, app_slug);
     }
+    // `active` lu du SNAPSHOT runtime (Task 8, plan 2026-12-01-console-
+    // admin) : après un switch de modèle à chaud, ged-am lit la valeur
+    // réelle — jamais l'env boot devenue mensongère. Shape inchangé.
+    let active = state.settings_snapshot().docia_model;
     let client = OllamaClient::from_cfg(&state.cfg);
     match client.list_models().await {
         Ok(installed) => Json(json!({
-            "active": state.cfg.docia_model,
+            "active": active,
             "installed": installed,
             "ollama_ok": true,
         }))
@@ -124,7 +134,7 @@ async fn models(State(state): State<Arc<AppState>>, user: HubUser) -> Response {
         Err(err) => {
             warn!("⚠️ /api/v1/models : Ollama injoignable : {err}");
             Json(json!({
-                "active": state.cfg.docia_model,
+                "active": active,
                 "installed": [],
                 "ollama_ok": false,
             }))
@@ -557,4 +567,157 @@ async fn admin_analyse_detail(
         }))
         .into_response(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Réglages vivants + moteur (Task 8, plan 2026-12-01-console-admin,
+// spec §5.4) — GET/PUT/DELETE settings (validation EN BLOC, traçabilité),
+// engine (tags + sonde /api/ps + état worker).
+// ---------------------------------------------------------------------------
+
+/// GET /api/v1/admin/settings — valeurs effectives + source
+/// (`default`/`env`/`db`), libellés du CATALOG (UI Réglages), traçabilité
+/// `updated_by`/`updated_at` des overrides.
+async fn admin_settings_get(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+    let _ = guard;
+    match crate::settings::read_settings_state(state.pool(), &state.cfg).await {
+        Ok(body) => Json(body).into_response(),
+        Err(err) => {
+            error!("❌ GET settings : {err}");
+            erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            )
+        }
+    }
+}
+
+/// PUT /api/v1/admin/settings — modification EN BLOC ATOMIQUE : TOUTES les
+/// clés sont validées d'abord (une seule invalide → 422 `{error, details}`,
+/// aucune écriture, snapshot inchangé) ; sinon upserts tracés
+/// (`updated_by` = sub du token admin) + rebuild/swap du snapshot
+/// ([`crate::settings::apply_db_overrides`], qui ajuste aussi le permis de
+/// concurrence) + log `avant → après` par clé.
+async fn admin_settings_put(
+    State(state): State<Arc<AppState>>,
+    guard: RoleGuard,
+    user: HubUser,
+    Json(body): Json<Value>,
+) -> Response {
+    let _ = guard;
+    let Some(demandes) = body.as_object() else {
+        return erreur(StatusCode::UNPROCESSABLE_ENTITY, "objet {clé: valeur} attendu");
+    };
+    // 1. Validation EN BLOC (aucune écriture tant qu'une clé est invalide).
+    let mut details = serde_json::Map::new();
+    for (key, value) in demandes {
+        if let Err(err) = crate::settings::validate_value(key, value) {
+            details.insert(key.clone(), json!(err));
+        }
+    }
+    if !details.is_empty() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": "réglages invalides", "details": Value::Object(details)})),
+        )
+            .into_response();
+    }
+    // 2. Upserts tracés + logs avant → après.
+    let avant = state.settings_snapshot();
+    let updated_by = user.user.sub.clone();
+    let mut updated: Vec<String> = Vec::new();
+    for (key, value) in demandes {
+        if let Err(err) = crate::settings::upsert_setting(state.pool(), key, value, &updated_by).await
+        {
+            error!("❌ PUT settings ({key}) : upsert : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+        if let (Some(ancienne), Some(nouvelle)) = (avant.get_json(key), Some(value.clone())) {
+            tracing::info!("⚙️ Réglage {key} : {ancienne} → {nouvelle} (par {updated_by})");
+        } else {
+            tracing::info!("⚙️ Réglage {key} modifié (par {updated_by})");
+        }
+        updated.push(key.clone());
+    }
+    // 3. Rebuild + swap du snapshot (ajuste le permis de concurrence).
+    if let Err(err) = crate::settings::apply_db_overrides(&state).await {
+        error!("❌ PUT settings : rebuild snapshot : {err}");
+        return erreur(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Opération impossible : {err}"),
+        );
+    }
+    Json(json!({ "updated": updated })).into_response()
+}
+
+/// DELETE /api/v1/admin/settings/{key} — remise au défaut env (override
+/// supprimé, snapshot rebuild/swappé). Clé inconnue du CATALOG → 422.
+async fn admin_settings_delete(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let _ = guard;
+    // Seules les clés pilotables du CATALOG sont resetables — une inconnue
+    // (ou une clé socle/m2m) → 422.
+    let connue = crate::settings::CATALOG.iter().any(|d| d.key == key);
+    if !connue {
+        return erreur(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("clé non pilotable : {key}"),
+        );
+    }
+    if let Err(err) = crate::settings::delete_setting(state.pool(), &key).await {
+        error!("❌ DELETE settings ({key}) : {err}");
+        return erreur(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Opération impossible : {err}"),
+        );
+    }
+    if let Err(err) = crate::settings::apply_db_overrides(&state).await {
+        error!("❌ DELETE settings ({key}) : rebuild snapshot : {err}");
+        return erreur(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Opération impossible : {err}"),
+        );
+    }
+    tracing::info!("⚙️ Réglage {key} remis au défaut (override supprimé)");
+    Json(json!({ "reset": [key] })).into_response()
+}
+
+/// GET /api/v1/admin/engine — vue moteur de l'onglet Moteur (Task 8) :
+/// modèle actif (snapshot), installés (tags), CHARGÉS + VRAM (sonde
+/// /api/ps), joignabilité, état worker. Toute erreur Ollama →
+/// `installed:[]`/`loaded:[]` + `ollama_ok:false` (STATUT, jamais une
+/// erreur HTTP — même philosophie que la sonde v0.1).
+async fn admin_engine(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+    let _ = guard;
+    let snapshot = state.settings_snapshot();
+    let client = OllamaClient::from_cfg(&state.cfg);
+    let (installed, loaded, ollama_ok) = match client.list_models().await {
+        Ok(installed) => match client.list_loaded().await {
+            Ok(loaded) => (installed, loaded.iter().map(|m| json!({
+                "name": m.name, "size_vram": m.size_vram,
+            })).collect::<Vec<_>>(), true),
+            Err(err) => {
+                warn!("⚠️ engine : /api/ps injoignable : {err}");
+                (installed, Vec::new(), true)
+            }
+        },
+        Err(err) => {
+            warn!("⚠️ engine : Ollama injoignable : {err}");
+            (Vec::new(), Vec::new(), false)
+        }
+    };
+    Json(json!({
+        "active": snapshot.docia_model,
+        "installed": installed,
+        "loaded": loaded,
+        "ollama_ok": ollama_ok,
+        "worker_enabled": snapshot.docia_worker_enabled,
+    }))
+    .into_response()
 }
