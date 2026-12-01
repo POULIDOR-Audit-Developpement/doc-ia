@@ -1,5 +1,24 @@
 # Changelog - Doc IA
 
+## [0.5.1] - 1 décembre 2026
+
+### 🧹 Mineurs de revue — console admin v0.5
+
+- **PUT settings** : upserts groupés dans UNE transaction (échec DB = aucune
+  écriture partielle) + sérialisation des écritures (Mutex `settings_write`)
+  — deux PUT simultanés ne peuvent plus désynchroniser le permis de
+  concurrence.
+- **Worker** : réconciliation des réglages enveloppée dans l'isolation
+  panic par tick (parité run_once/sweep — aucune panic ne peut tuer la
+  boucle silencieusement).
+- **`GET /api/v1/admin/jobs`** : la réponse annonce son `limit` (100).
+- **Front** : les jobs terminaux (`done`/`error`) n'affichent plus une
+  « prochaine tentative » révolue (`—`) ; le message d'erreur 422 des
+  Réglages pointe le motif réel (dans le message, plus « journaux API »).
+- **Tests/docs** : durée moyenne des stats épinglée numériquement (120 s
+  contrôlées) ; table endpoints, shape jobs et pagination du CHANGELOG
+  alignés sur le code.
+
 ## [0.5.0] - 1 décembre 2026
 
 ### 🎛️ Console admin v0.5 — onglets, détail d'analyse, file de jobs, réglages à chaud
