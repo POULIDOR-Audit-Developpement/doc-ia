@@ -49,8 +49,10 @@ export default function EngineTab() {
     if (engine?.active) setModeleChoisi(engine.active)
   }, [engine?.active])
 
-  // Mutation settings partagée : changement de modèle + pause/reprise worker.
-  const majSettings = useApiMutation({
+  // Mutations settings SÉPARÉES (même contrat PUT, mêmes invalidations) :
+  // les erreurs de changement de modèle ne s'affichent que sur la carte
+  // Modèle, celles de pause/reprise que sur la carte Worker.
+  const majModele = useApiMutation({
     endpoint: '/api/v1/admin/settings',
     method: 'PUT',
     invalidateKeys: [['admin', 'settings'], ['admin', 'engine'], ['admin', 'stats']],
@@ -58,6 +60,11 @@ export default function EngineTab() {
       onSuccess: () => setNoticeModele(null),
       onError: (err) => setNoticeModele({ erreur: err }),
     },
+  })
+  const majWorker = useApiMutation({
+    endpoint: '/api/v1/admin/settings',
+    method: 'PUT',
+    invalidateKeys: [['admin', 'settings'], ['admin', 'engine'], ['admin', 'stats']],
   })
 
   const ollamaOk = Boolean(engine?.ollama_ok)
@@ -67,7 +74,7 @@ export default function EngineTab() {
 
   const appliquerModele = () => {
     if (!modeleChoisi || modeleChoisi === engine?.active) return
-    majSettings.mutate({ docia_model: modeleChoisi })
+    majModele.mutate({ docia_model: modeleChoisi })
   }
 
   return (
@@ -131,13 +138,13 @@ export default function EngineTab() {
                 type="button"
                 className="hub-button hub-button--sm"
                 disabled={
-                  majSettings.isPending ||
+                  majModele.isPending ||
                   !modeleChoisi ||
                   modeleChoisi === engine.active
                 }
                 onClick={appliquerModele}
               >
-                {majSettings.isPending ? 'Application…' : 'Appliquer'}
+                {majModele.isPending ? 'Application…' : 'Appliquer'}
               </button>
             </div>
 
@@ -196,7 +203,7 @@ export default function EngineTab() {
                 restent acceptés.
               </span>
             </p>
-            {majSettings.isPending && (
+            {majWorker.isPending && (
               <p className="data-loading" style={{ padding: 'var(--hub-space-2)' }}>
                 Modification en cours…
               </p>
@@ -204,8 +211,8 @@ export default function EngineTab() {
             <button
               type="button"
               className="hub-button hub-button-secondary hub-button--sm"
-              disabled={majSettings.isPending}
-              onClick={() => majSettings.mutate({ docia_worker_enabled: !workerActif })}
+              disabled={majWorker.isPending}
+              onClick={() => majWorker.mutate({ docia_worker_enabled: !workerActif })}
               title={
                 workerActif
                   ? 'Met le worker en pause (docia_worker_enabled=false, appliqué au prochain tick)'
@@ -222,9 +229,9 @@ export default function EngineTab() {
                 </>
               )}
             </button>
-            {majSettings.error && (
+            {majWorker.error && (
               <div className="hub-alert hub-alert-danger" role="alert" style={{ marginTop: 'var(--hub-space-3)' }}>
-                Modification impossible : {majSettings.error.message}
+                Modification impossible : {majWorker.error.message}
               </div>
             )}
           </>

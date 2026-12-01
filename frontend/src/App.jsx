@@ -6,6 +6,7 @@ import Header from '@poulidor/hub-socle/components/Header.jsx'
 import AnalysesTab from './components/AnalysesTab'
 import JobsTab from './components/JobsTab'
 import EngineTab from './components/EngineTab'
+import SettingsTab from './components/SettingsTab'
 
 // Shell Doc IA — console admin à onglets (Task 9, plan
 // 2026-12-01-console-admin, spec §6.1, option A validée sur maquette).
@@ -23,9 +24,7 @@ const ONGLETS = [
   { id: 'analyses', label: 'Analyses', icone: ClipboardList, composant: AnalysesTab },
   { id: 'jobs', label: 'File de jobs', icone: ListTree, composant: JobsTab },
   { id: 'engine', label: 'Moteur', icone: Cpu, composant: EngineTab },
-  // Task 11 : le panneau Réglages arrive avec son commit — onglet affiché
-  // mais désactivé en attendant (jamais de panneau vide).
-  { id: 'settings', label: 'Réglages', icone: Settings2, composant: null },
+  { id: 'settings', label: 'Réglages', icone: Settings2, composant: SettingsTab },
 ]
 
 function App() {
@@ -125,17 +124,6 @@ function App() {
                 tabIndex={0}
               >
                 <ongletActif.composant />
-              </div>
-            )}
-            {!ongletActif.composant && (
-              <div
-                role="tabpanel"
-                id={`panneau-${ongletActif.id}`}
-                aria-labelledby={`onglet-${ongletActif.id}`}
-                tabIndex={0}
-                className="data-loading"
-              >
-                Onglet en cours de livraison (Task 11 du plan console admin).
               </div>
             )}
           </>
