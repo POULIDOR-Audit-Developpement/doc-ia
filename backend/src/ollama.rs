@@ -60,6 +60,15 @@ impl fmt::Display for OllamaError {
 
 impl std::error::Error for OllamaError {}
 
+/// Options LLM d'un appel (snapshot runtime — Task 4, spec §5.3) : le
+/// modèle, le timeout et la température sont lus à chaque traitement.
+#[derive(Debug, Clone)]
+pub struct LlmOptions {
+    pub model: String,
+    pub timeout_secs: u64,
+    pub temperature: f64,
+}
+
 /// Client HTTP du service Ollama (réseau interne compose).
 #[derive(Debug, Clone)]
 pub struct OllamaClient {
@@ -94,21 +103,37 @@ impl OllamaClient {
     /// POST `/api/chat` en JSON forcé ; retourne le `message.content`
     /// du modèle PARSE en JSON (le contrat `format: "json"` d'Ollama
     /// garantit un contenu JSON — s'il ne l'est pas, c'est une erreur
-    /// gardée [`OllamaError::Reponse`], jamais une panic).
+    /// gardée [`OllamaError::Reponse`], jamais une panic). Options par
+    /// défaut dérivées du client (compat tests : modèle/timeout du boot,
+    /// température 0.1).
     pub async fn chat_json(&self, system: &str, user: &str) -> Result<Value, OllamaError> {
-        self.chat_json_v(system, user, &[]).await
+        self.chat_json_v(
+            system,
+            user,
+            &[],
+            &LlmOptions {
+                model: self.model.clone(),
+                timeout_secs: self.timeout.as_secs(),
+                temperature: 0.1,
+            },
+        )
+        .await
     }
 
     /// Chat multimodal (v0.4, design 2026-11-30-docia-branchement-ged
     /// §4.2) : `images` = base64 DÉJÀ ENCODÉS, portés par le message user
     /// (contrat `/api/chat` d'Ollama : champ `images` au niveau du
     /// message). Vide → champ ABSENT du payload (contrat texte seul
-    /// inchangé, zéro breakage des appels existants).
+    /// inchangé, zéro breakage des appels existants). `opts` = snapshot
+    /// runtime (Task 4, plan 2026-12-01-console-admin) : modèle, timeout
+    /// et température lus À CHAQUE appel (hot-reload) — plus de
+    /// température littérale 0.1 (ancien `ollama.rs` v0.4.1).
     pub async fn chat_json_v(
         &self,
         system: &str,
         user: &str,
         images: &[String],
+        opts: &LlmOptions,
     ) -> Result<Value, OllamaError> {
         let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
         let mut message_user = json!({"role": "user", "content": user});
@@ -116,7 +141,7 @@ impl OllamaClient {
             message_user["images"] = json!(images);
         }
         let corps = json!({
-            "model": self.model,
+            "model": opts.model,
             "messages": [
                 {"role": "system", "content": system},
                 message_user,
@@ -124,10 +149,10 @@ impl OllamaClient {
             // JSON forcé : sortie contrainte au schéma du prompt (spec §4.1).
             "stream": false,
             "format": "json",
-            "options": {"temperature": 0.1},
+            "options": {"temperature": opts.temperature},
         });
         let http = reqwest::Client::builder()
-            .timeout(self.timeout)
+            .timeout(Duration::from_secs(opts.timeout_secs))
             .build()
             .map_err(|err| OllamaError::Reseau(err.to_string()))?;
         let reponse = http

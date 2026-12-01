@@ -411,6 +411,7 @@ impl Processor for StubProcessor {
         _analysis_id: &str,
         _profile: &doc_ia::types::Profile,
         _temp_path: &std::path::Path,
+        _settings: &doc_ia::settings::RuntimeSettings,
     ) -> Result<ProcessorOutput, doc_ia::worker::ProcessorError> {
         Ok(ProcessorOutput {
             result: AnalysisResult {

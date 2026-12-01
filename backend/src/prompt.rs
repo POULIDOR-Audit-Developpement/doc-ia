@@ -18,7 +18,7 @@
 
 use serde_json::json;
 
-use crate::settings::{RuntimeSettings, PROMPT_SYSTEM_DEFAULT};
+use crate::settings::RuntimeSettings;
 use crate::types::Profile;
 
 /// Balises encadrant le texte documentaire dans le prompt utilisateur.

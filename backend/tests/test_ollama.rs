@@ -23,7 +23,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use std::collections::BTreeMap;
 
 use doc_ia::config::Config;
-use doc_ia::ollama::{parse_llm_json, OllamaClient, OllamaError};
+use doc_ia::ollama::{parse_llm_json, LlmOptions, OllamaClient, OllamaError};
 use doc_ia::prompt::build_prompt;
 use doc_ia::settings::RuntimeSettings;
 use doc_ia::types::{CategorySpec, FieldSpec, FieldType, Profile};
@@ -311,7 +311,7 @@ async fn chat_json_v_porte_les_images_dans_le_message_user() {
     const B64: &str = "aVJhdmVycG9pcg=="; // base64 arbitraire (PNG fictif)
 
     client(&serveur.uri(), Duration::from_secs(10))
-        .chat_json_v("systeme", "utilisateur", &[B64.to_string()])
+        .chat_json_v("systeme", "utilisateur", &[B64.to_string()], &opts())
         .await
         .expect("stub 200 : réponse attendue");
 
@@ -350,7 +350,7 @@ async fn chat_json_sans_images_n_envoie_pas_de_champ_images() {
         .await;
 
     client(&serveur.uri(), Duration::from_secs(10))
-        .chat_json_v("s", "u", &[])
+        .chat_json_v("s", "u", &[], &opts())
         .await
         .expect("stub 200");
 
@@ -406,4 +406,14 @@ async fn parse_llm_json_tolere_alternates_et_confidence_absents() {
         "warnings = {:?}",
         resultat.warnings
     );
+}
+
+/// Options LLM dérivées du client (température 0.1 — contrat historique
+/// des tests chat ; le hot-reload réel passe le snapshot runtime).
+fn opts() -> LlmOptions {
+    LlmOptions {
+        model: "docia-llm".to_string(),
+        timeout_secs: 10,
+        temperature: 0.1,
+    }
 }

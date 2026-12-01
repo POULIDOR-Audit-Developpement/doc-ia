@@ -8,7 +8,7 @@
 //!
 //! - PDF (`application/pdf`) : `pdftotext -enc UTF-8 <fichier> -` ;
 //!   heuristique « scan » : texte trim < 20 caractères → OCR (pdftoppm
-//!   rasterise à 300 dpi puis tesseract page par page, langue `fra`,
+//!   rasterise à `docia_ocr_dpi` puis tesseract page par page, langue `docia_ocr_lang`,
 //!   sorties concaténées) ;
 //! - `image/*` : tesseract direct ;
 //! - tout autre mime → [`ExtractionOutcome::Skipped`] (le worker posera
@@ -26,14 +26,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::config::Config;
-
-/// Seuil « PDF natif vs scan » : texte trim en-deçà → tentative d'OCR.
-const SCAN_TEXT_THRESHOLD: usize = 20;
-/// DPI de rasterisation pdftoppm avant OCR (fixé par le plan Task 4).
-const OCR_DPI: u32 = 300;
-/// Langue tesseract (documents du parc en français — fixé par le plan).
-const OCR_LANG: &str = "fra";
+use crate::settings::RuntimeSettings;
 
 /// Résultat d'extraction : texte (PDF natif ou scan OCR) ou mime non
 /// extractible (raison posée en base, ex. `format_non_supporte`).
@@ -49,17 +42,17 @@ pub enum ExtractionOutcome {
 pub async fn run_extraction(
     path: &Path,
     mime: &str,
-    cfg: &Config,
+    settings: &RuntimeSettings,
 ) -> Result<ExtractionOutcome, Box<dyn Error>> {
     let texte = match mime {
         // PDF natif : pdftotext écrit le texte sur stdout (`-`).
         "application/pdf" => {
             let mut command = tokio::process::Command::new("pdftotext");
             command.arg("-enc").arg("UTF-8").arg(path).arg("-");
-            let direct = run_capture(command, cfg).await?;
-            if direct.trim().chars().count() < SCAN_TEXT_THRESHOLD {
+            let direct = run_capture(command, settings).await?;
+            if direct.trim().chars().count() < settings.docia_scan_threshold_chars {
                 // Heuristique scan : (presque) pas de couche texte → OCR.
-                ocr_pdf(path, cfg).await?
+                ocr_pdf(path, settings).await?
             } else {
                 direct
             }
@@ -67,8 +60,8 @@ pub async fn run_extraction(
         // Image : tesseract direct sur le fichier.
         image if image.starts_with("image/") => {
             let mut command = tokio::process::Command::new("tesseract");
-            command.arg(path).arg("-").arg("-l").arg(OCR_LANG);
-            run_capture(command, cfg).await?
+            command.arg(path).arg("-").arg("-l").arg(&settings.docia_ocr_lang);
+            run_capture(command, settings).await?
         }
         // Office, archives, vidéos… : pas d'extraction v0.1.
         _ => {
@@ -79,19 +72,19 @@ pub async fn run_extraction(
     };
     Ok(ExtractionOutcome::Text(truncate_text(
         &texte,
-        cfg.docia_text_max_bytes,
+        settings.docia_text_max_bytes,
     )))
 }
 
-/// OCR d'un PDF « scan » : rasterisation `pdftoppm -r 300 -png` dans un
+/// OCR d'un PDF « scan » : rasterisation `pdftoppm -r {docia_ocr_dpi} -png` dans un
 /// tempdir PUIS tesseract page par page (tri NUMÉRIQUE du suffixe —
 /// `page-10` après `page-2`), sorties concaténées.
-async fn ocr_pdf(path: &Path, cfg: &Config) -> Result<String, Box<dyn Error>> {
+async fn ocr_pdf(path: &Path, settings: &RuntimeSettings) -> Result<String, Box<dyn Error>> {
     let tmp = tempfile::tempdir()?;
     let prefix = tmp.path().join("page");
     let mut command = tokio::process::Command::new("pdftoppm");
-    command.arg("-r").arg(OCR_DPI.to_string()).arg("-png").arg(path).arg(&prefix);
-    run_capture(command, cfg).await?;
+    command.arg("-r").arg(settings.docia_ocr_dpi.to_string()).arg("-png").arg(path).arg(&prefix);
+    run_capture(command, settings).await?;
 
     let mut pages: Vec<(u32, PathBuf)> = Vec::new();
     for entry in std::fs::read_dir(tmp.path())? {
@@ -114,8 +107,8 @@ async fn ocr_pdf(path: &Path, cfg: &Config) -> Result<String, Box<dyn Error>> {
     let mut out = String::new();
     for (_, page) in pages {
         let mut command = tokio::process::Command::new("tesseract");
-        command.arg(&page).arg("-").arg("-l").arg(OCR_LANG);
-        let texte = run_capture(command, cfg).await?;
+        command.arg(&page).arg("-").arg("-l").arg(&settings.docia_ocr_lang);
+        let texte = run_capture(command, settings).await?;
         out.push_str(texte.trim());
         out.push('\n');
     }
@@ -129,11 +122,11 @@ async fn ocr_pdf(path: &Path, cfg: &Config) -> Result<String, Box<dyn Error>> {
 /// poppler/tesseract — l'appelant ne panic JAMAIS.
 async fn run_capture(
     mut command: tokio::process::Command,
-    cfg: &Config,
+    settings: &RuntimeSettings,
 ) -> Result<String, Box<dyn Error>> {
     let program = command.as_std().get_program().to_string_lossy().to_string();
     command.kill_on_drop(true);
-    let timeout = Duration::from_secs(cfg.docia_text_page_timeout_secs);
+    let timeout = Duration::from_secs(settings.docia_text_page_timeout_secs);
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| format!("{program} : timeout de {timeout:?} dépassé"))?
@@ -163,14 +156,9 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> String {
     text[..end].to_string()
 }
 
-/// DPI de rasterisation de la 1ʳᵉ page pour la vision (v0.4) — miroir
-/// ged-am (le layout est décisif même à 100 dpi ; l'OCR texte, lui, reste
-/// à `OCR_DPI` 300).
-const VISION_DPI: u32 = 100;
-
 /// Rasterise la 1ʳᵉ page du document pour l'analyse vision (design
-/// 2026-11-30-docia-branchement-ged §4.2) : PDF → `pdftoppm -f 1 -l 1
-/// -r 100 -png` ; images DÉCODABLES par Ollama (stb_image : png/jpeg/gif/
+/// 2026-11-30-docia-branchement-ged §4.2) : PDF → `pdftoppm -f 1 -l 1 -r
+/// {docia_vision_dpi} -png` ; images DÉCODABLES par Ollama (stb_image : png/jpeg/gif/
 /// bmp) → octets bruts ; **tiff/webp → None** (review I-1 : le décodeur
 /// ne les supporte pas — leurs octets feraient échouer l'appel chat sur
 /// des analyses qui réussissent en texte seul ; on retombe sur le chemin
@@ -181,7 +169,7 @@ const VISION_DPI: u32 = 100;
 pub async fn first_page_image(
     path: &Path,
     mime: &str,
-    cfg: &Config,
+    settings: &RuntimeSettings,
 ) -> Option<(String, Vec<u8>)> {
     if mime.starts_with("image/") {
         // Whitelist formats décodables par Ollama (review I-1) : tiff/webp
@@ -208,11 +196,11 @@ pub async fn first_page_image(
         .arg("-l")
         .arg("1")
         .arg("-r")
-        .arg(VISION_DPI.to_string())
+        .arg(settings.docia_vision_dpi.to_string())
         .arg("-png")
         .arg(path)
         .arg(&prefix);
-    run_capture(command, cfg).await.ok()?;
+    run_capture(command, settings).await.ok()?;
     // pdftoppm pad le suffixe selon le total de pages du document
     // (`vision-1.png` ici, `vision-01.png` si le PDF en compte 10+) :
     // on prend le (seul) PNG produit, quel que soit son suffixe.
