@@ -137,8 +137,13 @@ Deux couches :
 dépendance ; guard jamais maintenu across `.await` — lecture snapshot par `load()` clone).
 
 - **Boot** (main.rs, après `socle.build` qui fournit le pool) : `RuntimeSettings::from_config(&cfg)` puis
-  `apply_db_overrides(state)` **best-effort** (DB absente au boot = mode dégradé → défauts env, log warn ;
-  la DB reviendra, les GET reliront).
+  `apply_db_overrides(state)` **best-effort** — deux causes d'échec assumées : DB absente (mode dégradé socle)
+  OU table `app_settings` pas encore créée (la migration 110 est appliquée dans `run_lifespan`, APRÈS
+  `AppState::new`/`worker::spawn`). En échec : `state.settings_degraded = true` (AtomicBool), défauts env,
+  log warn. **Réconciliation paresseuse** : tant que le flag est levé, le tick du worker ET chaque
+  `GET /api/v1/admin/settings` retentent `apply_db_overrides` ; au premier succès → swap + flag baissé +
+  log info. Une seule instance api écrit (PUT) → pas d'autre source de divergence ; le flag garantit
+  qu'aucune divergence « affiché ≠ effectif » ne survit à la DB revenue.
 - **PUT** (une modification) : valider → upsert DB (`updated_by` = sub du token) → rebuild snapshot complet
   → `*state.settings.write() = nouveau` → log info. Écriture DB réussie AVANT le swap (source de vérité DB).
 - **DELETE** reset d'une clé : `DELETE FROM app_settings WHERE key=$1` → rebuild+swap (retour au défaut env).
@@ -162,7 +167,11 @@ dépendance ; guard jamais maintenu across `.await` — lecture snapshot par `lo
   et `{fields}`. Les consignes (schéma JSON, abstention, dates ISO) vivent DANS le template éditable —
   l'admin peut les affaiblir, c'est assumé et documenté dans l'UI (« modifier le prompt change le comportement
   du moteur ; la garde anti-hallucination reste active »). `validation.rs` n'est pas contournable.
-- **POST analyses** : la limite de taille lit `settings` (snapshot par requête) au lieu de `cfg`.
+- **POST analyses** : la limite de taille est lue du snapshot au fil des chunks (limite effective à chaud,
+  hausse comme baisse). La couche axum `DefaultBodyLimit` (aujourd'hui calculée une fois au boot,
+  `analyses.rs:64-79`) est posée au **plafond dur** = borne haute de la plage de validation + marge
+  multipart (≈ 550 Mo) : elle ne borne que le pire cas réseau ; la limite métier effective reste celle du
+  snapshot. Hausse au-delà du plafond dur = redéploiement (documenté dans l'UI Réglages).
 - `OllamaClient` : `chat_json_v` gagne `model`, `timeout`, `temperature` en paramètres (lus du snapshot par
   l'appelant) ; `temperature` n'est plus le littéral 0.1.
 
@@ -181,11 +190,25 @@ Sous-routeur console existant (`require_role(RoleLevel::ADMIN)` strict, comme `/
 | `DELETE /api/v1/admin/settings/{key}` | `{reset:[<key>]}` | remise au défaut env ; 422 si clé non pilotable |
 | `GET /api/v1/admin/engine` | `{active, installed, loaded:[{name,size_vram}], ollama_ok, worker_enabled}` | fusion models + sonde `GET {ollama}/api/ps` (nouvelle méthode `list_loaded`, timeout sondage 5 s, échec → `loaded:[]` sans erreur HTTP, même philosophie que `list_models`) |
 
-Les routes composite existantes (`/api/v1/models`, reprocess) ne changent pas ; `/api/v1/models` reste pour
-le contrat M2M, la console consomme `/api/v1/admin/engine`.
+Les routes composite existantes (`/api/v1/models`, reprocess) ne changent pas de shape ; `/api/v1/models`
+reste pour le contrat M2M, la console consomme `/api/v1/admin/engine`. **`/api/v1/models` lit désormais
+`active` depuis le snapshot runtime** (décision designer, builder check : sinon un switch à chaud laisserait
+ged-am lire un modèle mensonger) — shape 200 et clé `ollama_ok` identiques, yaml inchangé ; les tests M2M
+assertant `active == DOCIA_MODEL` env sont mis à jour (`active == snapshot`).
 
-**Reprocess — UX backend inchangée** (202 acte admin, reset + nouveau job). C'est le FRONT qui rend le
-piège honnête (§6.2).
+**Reprocess — sémantique corrigée** (décision designer, builder check 01/12 : la v0.1 insère un second job
+sans annuler le premier ; à concurrence 1, le job d'origine est claimé le premier, atteint l'état terminal,
+purge la source (E-①) → le job du reprocess converge `fichier_source_introuvable`. Le reprocess « qui
+marche » n'existait donc nulle part). Correctif, dans la MÊME TRANSACTION que le reset :
+- `DELETE FROM jobs WHERE analysis_id=$1 AND state='pending'` — les jobs jamais claimés sont remplacés par
+  le nouveau (le reprocess retrouve une utilité réelle : débloquer une analyse `pending` collée) ;
+- un job `state='running'` (travail en vol, non annulable proprement sans token d'annulation) → **409**
+  `{error:"analyse_en_cours"}`, rien n'est écrit ;
+- l'état terminal reste traité comme aujourd'hui (reset + nouveau job → `fichier_source_introuvable` au
+  claim : source purgée) — c'est le FRONT qui désactive le cas avec explication (§6.2), la conservation
+  source étant l'option C non retenue.
+`POST /api/v1/analyses/{id}/reprocess` reste dans `m2m_share.yaml` (shape inchangé, 202/404 identiques,
+**409 ajouté** — évolution additive du contrat, à mentionner dans docs/API.md).
 
 ### 5.5 Sécurité
 
@@ -231,10 +254,12 @@ Nouveaux composants (`frontend/src/components/`) :
   droite de la carte, sans animation lourde — apparition sèche, char performance).
 - **Icônes** Lucide React + `hub-icon` (pas d'emoji). Aucun `alert()` : notices via `hub-alert` (succès
   reprocess existant) et erreurs inline.
-- **Reprocess honnête** : bouton actif seulement pour `pending`/`running` (la source est en mémoire, ça
-  marche) avec **confirmation inline en deux temps** (« Confirmer — le résultat courant sera écrasé ») ;
-  pour les états terminaux : bouton désactivé + tooltip « Source purgée — ré-analyse impossible (conservation
-  source : option future C) ». Le drawer affiche le même gating.
+- **Reprocess honnête** (aligné sur la sémantique corrigée §5.4) : bouton actif seulement pour `pending`
+  (le seul cas réellement fonctionnel — débloquer une analyse collée) avec **confirmation inline en deux
+  temps** (« Confirmer — le résultat courant sera écrasé ») ; `running` → désactivé avec tooltip
+  « Analyse en cours — attendre la fin (le serveur refuserait : 409) » ; états terminaux → désactivé +
+  tooltip « Source purgée — ré-analyse impossible (conservation source : option future C) ». Le drawer
+  affiche le même gating. Un 409 éventuel s'affiche en `hub-alert`.
 - **Changement de modèle actif** (EngineTab) : sélecteur parmi `installed` (sonde /api/tags) ; si Ollama est
   injoignable, saisie libre avec avertissement. Le changement passe par PUT settings → chaud.
 - **Prompt** : textarea mono + compteur de caractères + bouton « Remettre à défaut » (DELETE) + rappel que la
@@ -253,6 +278,9 @@ Nouveaux composants (`frontend/src/components/`) :
   (pattern existant).
 - Front : découpage des sous-composants du formulaire Réglages si `SettingsTab` devient trop gros.
 - Le texte exact des tooltips/notices (français, ton de l'app).
+- **Build local dans le worktree** : le symlink `socle → ../../HUBsocle` (référencé par le `file:../socle/*`
+  de `frontend/package.json`) n'existe pas dans le worktree — le recréer pour un dev front local, ou builder
+  via Docker (le `COPY --from=socle` du Dockerfile.frontend ne dépend pas du symlink).
 
 ## 8. Vérification (critères de succès)
 
@@ -262,12 +290,18 @@ Nouveaux composants (`frontend/src/components/`) :
 3. Une analyse `error` affiche sa cause ; une analyse avec warning l'affiche dans la liste.
 4. La file de jobs montre les états/tentatives/backoff ; les comptes de l'onglet Analyses matchent `/stats`.
 5. Changer `docia_temperature` OU `docia_prompt_system` OU `docia_max_concurrent_analyses` OU le modèle actif
-   prend effet **sans redémarrage** (prochaine analyse / prochain tick) — vérifié par une analyse post-changement.
+   OU la taille max prend effet **sans redémarrage** (prochaine analyse / prochain tick) — vérifié par une
+   analyse post-changement ; la hausse de taille max est efficace jusqu'au plafond dur compose (~550 Mo).
 6. `docia_worker_enabled=false` met la file en pause observable (jobs restent `pending`) ; la reprise traite.
 7. Le contrat M2M est intact : POST/GET analyses service-account répondent pareil (tests existants verts),
-   `m2m_share.yaml` inchangé (diff vide).
+   `m2m_share.yaml` inchangé (diff vide) ; `/api/v1/models` reflète le snapshot après un switch à chaud.
 8. Un PUT hors plage → 422, aucune écriture, aucun swap.
 9. Console utilisable en dark mode sans régression visuelle (tokens uniquement).
+10. Reprocess : `pending` → 202 et les jobs `pending` antérieurs sont remplacés (un seul job reste) ;
+    `running` → 409 sans aucune écriture ; terminal → 202 (comportement v0.1) mais l'UI l'explique.
+11. Boot en mode dégradé (DB down ou migration pas encore passée) : dès que la DB répond, le snapshot
+    converge automatiquement (tick worker ou premier GET settings) — flag `settings_degraded` baissé,
+    vérifié par les logs.
 
 ## 9. Risques et parades
 
