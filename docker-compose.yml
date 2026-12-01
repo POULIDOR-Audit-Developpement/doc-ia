@@ -187,8 +187,8 @@ services:
       # Écoute réseau interne seule ; aucun mapping de ports.
       - OLLAMA_HOST=0.0.0.0
       # Modèle chargé chaud entre les analyses (pas de cold-start timeout
-      # après idle — miroir ged-am) ; les blobs restent en VRAM/GPU via
-      # l'overlay docker-compose.gpu.yml.
+      # après idle — miroir ged-am) ; les blobs restent en VRAM (GPU actif
+      # par défaut, cf. deploy.resources.reservations ci-dessous).
       - OLLAMA_KEEP_ALIVE=30m
     healthcheck:
       test: ["CMD-SHELL", "ollama ls | grep -q docia-llm"]
@@ -199,10 +199,21 @@ services:
     deploy:
       resources:
         limits:
-          # 12g : Qwen2.5-VL-7B Q4_K_M + mmproj + contexte (le 7B ne tient
-          # pas confortablement sous 6g) ; GPU via overlay
-          # docker-compose.gpu.yml (mode cible v0.4).
+          # 12g RAM hôte : Qwen2.5-VL-7B Q4_K_M + mmproj + contexte (le 7B ne
+          # tient pas confortablement sous 6g).
           memory: 12g
+        reservations:
+          devices:
+            # GPU ACTIF PAR DÉFAUT (v0.5.2 — mode cible v0.4 atteint) :
+            # l'inférence vision en CPU pur (~6 t/s sur un 3700X) dépassait
+            # la patience d'analyse (180 s) → scans jamais enrichis ; sur
+            # RTX 3090 une analyse tombe à ~3-90 s. Prérequis hôte :
+            # NVIDIA GPU + NVIDIA Container Toolkit / CDI (déploiements
+            # clients sans GPU : rester sur une version ≤ 0.5.1 ou retirer
+            # ce bloc `reservations`).
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     logging:
       driver: "json-file"
       options:
