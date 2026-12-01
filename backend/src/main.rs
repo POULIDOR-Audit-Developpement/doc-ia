@@ -80,6 +80,15 @@ async fn run() {
     //    (contrat `spawn`, parité GED_WORKER_ENABLED ged-am).
     worker::spawn(state.clone(), processor);
 
+    // 2 bis. Réglages runtime (Task 3, plan 2026-12-01-console-admin) :
+    //    overrides DB appliqués best-effort — la DB peut être absente au
+    //    boot (mode dégradé socle) ou la migration 110 pas encore passée
+    //    (elle court dans `run_lifespan`, APRÈS ce point) : on part du
+    //    principe dégradé et la réconciliation paresseuse (tick du worker +
+    //    GET console) converge dès qu'une lecture réussit.
+    state.marquer_settings_degrades();
+    doc_ia::settings::reconcile_if_degraded(&state).await;
+
     // 3. Lifespan (register en fond, migrations, outbox, time-sync).
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handles = run_lifespan(state.socle.clone(), shutdown_rx).await;

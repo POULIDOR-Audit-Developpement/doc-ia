@@ -25,6 +25,9 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 // ---------------------------------------------------------------------------
 // Template système par défaut — l'ancien prompt statique, placeholders mis
 // à la place des listes rendues (byte-identique après rendu, cf. tests).
@@ -221,6 +224,141 @@ impl RuntimeSettings {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Persistance + snapshot (Task 3, plan 2026-12-01-console-admin, spec §5.2)
+// — table `app_settings` (migration 110) : overrides au-dessus des défauts
+// env. Source de vérité = cfg boot + rows DB ; `apply_db_overrides`
+// RECONSTRUIT toujours le snapshot complet (idempotent).
+// ---------------------------------------------------------------------------
+
+/// Upsert d'un override (PUT settings, Task 8 — la validation a déjà eu
+/// lieu ; `updated_by` = sub du token admin).
+pub async fn upsert_setting(
+    pool: &sqlx::PgPool,
+    key: &str,
+    value: &Value,
+    updated_by: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO app_settings (key, value, updated_by) VALUES ($1, $2::jsonb, $3) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
+         updated_by = EXCLUDED.updated_by, updated_at = NOW()",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(updated_by)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Suppression d'un override (reset « remettre à défaut » — le défaut env
+/// reprend la main au prochain rebuild du snapshot).
+pub async fn delete_setting(pool: &sqlx::PgPool, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM app_settings WHERE key = $1")
+        .bind(key)
+        .execute(pool)
+        .await
+        .map(|_| ())
+}
+
+/// Rebuild COMPLET du snapshot depuis la cfg boot + overrides DB (idempotent
+/// — aucune dérive incrémentale). Retourne le nombre d'overrides appliqués.
+/// Une row illisible/hors plage (ne doit pas arriver : le PUT valide) est
+/// sautée avec un log warn — jamais de blocage du moteur.
+pub async fn apply_db_overrides(state: &Arc<crate::state::AppState>) -> Result<usize, sqlx::Error> {
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT key, value FROM app_settings ORDER BY key")
+            .fetch_all(state.pool())
+            .await?;
+    let mut snapshot = RuntimeSettings::from_config(&state.cfg);
+    let mut appliques = 0usize;
+    for (key, value) in rows {
+        match snapshot.set_json(&key, &value) {
+            Ok(()) => appliques += 1,
+            Err(err) => tracing::warn!(
+                "⚠️ Override DB ignoré ({key}) : {err} — le défaut boot s'applique"
+            ),
+        }
+    }
+    state.store_settings(snapshot);
+    Ok(appliques)
+}
+
+/// Réconciliation paresseuse (spec §5.2) : no-op si le flag est bas ;
+/// sinon retente `apply_db_overrides` — succès → flag baissé + `info!`,
+/// échec (DB encore absente) → warn, flag RESTE levé (retenté au prochain
+/// tick du worker / GET settings, jusqu'à convergence).
+pub async fn reconcile_if_degraded(state: &Arc<crate::state::AppState>) {
+    use std::sync::atomic::Ordering;
+    if !state.settings_degraded.load(Ordering::Relaxed) {
+        return;
+    }
+    match apply_db_overrides(state).await {
+        Ok(n) => {
+            state.settings_degraded.store(false, Ordering::Relaxed);
+            tracing::info!(
+                "🧰 Réglages runtime réconciliés avec la DB ({n} override(s)) — mode dégradé levé"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                "⚠️ Réconciliation des réglages impossible (DB injoignable ?) — flag maintenu : {err}"
+            );
+        }
+    }
+}
+
+/// Shape du GET `/api/v1/admin/settings` (spec §5.4 + ruling pré-flight :
+/// `label` par clé, consommé par l'UI Réglages) :
+/// `{"settings": {<key> : {value, source, label, updated_by?, updated_at?}},
+///   "defaults": {<key> : value}}`.
+/// `source` : `"db"` (row présente — la valeur DB EST celle du snapshot
+/// après apply), `"env"` (diffère du défaut code : lue de l'env au boot),
+/// `"default"` (égale au défaut code).
+pub async fn read_settings_state(
+    pool: &sqlx::PgPool,
+    cfg: &Config,
+) -> Result<Value, sqlx::Error> {
+    // Défauts CODE (env vide) — la base de comparaison pour "default"/"env".
+    let defaults = RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new()));
+    let snapshot = RuntimeSettings::from_config(cfg);
+    let rows: Vec<(String, Value, String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(
+            "SELECT key, value, updated_by, updated_at FROM app_settings ORDER BY key",
+        )
+        .fetch_all(pool)
+        .await?;
+    let mut overrides: std::collections::HashMap<&str, (&Value, &str, chrono::DateTime<chrono::Utc>)> =
+        std::collections::HashMap::new();
+    for (key, value, updated_by, updated_at) in &rows {
+        overrides.insert(key.as_str(), (value, updated_by.as_str(), *updated_at));
+    }
+
+    let mut settings = serde_json::Map::new();
+    let mut defaults_map = serde_json::Map::new();
+    for def in CATALOG {
+        let default_value = defaults.get_json(def.key).unwrap_or(Value::Null);
+        let valeur_snapshot = snapshot.get_json(def.key).unwrap_or(Value::Null);
+        let (valeur, source) = match overrides.get(def.key) {
+            Some((v, _, _)) => ((*v).clone(), "db"),
+            None if valeur_snapshot == default_value => (valeur_snapshot, "default"),
+            None => (valeur_snapshot, "env"),
+        };
+        let mut entry = serde_json::Map::new();
+        entry.insert("value".into(), valeur);
+        entry.insert("source".into(), json!(source));
+        entry.insert("label".into(), json!(def.label));
+        if let Some((_, updated_by, updated_at)) = overrides.get(def.key) {
+            entry.insert("updated_by".into(), json!(updated_by));
+            entry.insert("updated_at".into(), json!(updated_at.to_rfc3339()));
+        }
+        settings.insert(def.key.to_string(), Value::Object(entry));
+        defaults_map.insert(def.key.to_string(), default_value);
+    }
+    Ok(json!({ "settings": Value::Object(settings), "defaults": Value::Object(defaults_map) }))
 }
 
 // ---------------------------------------------------------------------------

@@ -14,12 +14,15 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use doc_ia::config::Config;
 use doc_ia::prompt::build_prompt;
 use doc_ia::settings::{validate_value, RuntimeSettings, PROMPT_SYSTEM_DEFAULT};
 use doc_ia::types::{CategorySpec, FieldSpec, FieldType, Profile};
 use serde_json::json;
+
+use common::bench_api;
 
 fn profils() -> Profile {
     Profile {
@@ -172,4 +175,97 @@ fn build_prompt_utilise_le_template_editable() {
     assert!(systeme.contains("CHAMPS:"));
     assert!(systeme.contains("facture"));
     assert!(!systeme.contains("{categories}") && !systeme.contains("{fields}"));
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — snapshot en AppState : overrides DB, réconciliation dégradée,
+// ajustement de concurrence (harness bench_api : PG jetable + migrations).
+// ---------------------------------------------------------------------------
+
+/// Un override DB est appliqué au snapshot par `apply_db_overrides`
+/// (rebuild depuis cfg + rows — idempotent, source de vérité = cfg+DB).
+#[tokio::test]
+async fn override_db_applique_au_snapshot() {
+    let Some(bench) = bench_api(&[], Arc::new(common::StubProcessor)).await else { return };
+    assert!(
+        (bench.state.settings_snapshot().docia_temperature - 0.1).abs() < 1e-9,
+        "défaut température avant override"
+    );
+
+    doc_ia::settings::upsert_setting(
+        bench.state.pool(),
+        "docia_temperature",
+        &json!(0.4),
+        "admin-console",
+    )
+    .await
+    .expect("upsert app_settings");
+
+    let n = doc_ia::settings::apply_db_overrides(&bench.state)
+        .await
+        .expect("apply_db_overrides");
+    assert_eq!(n, 1, "un override appliqué");
+    assert!(
+        (bench.state.settings_snapshot().docia_temperature - 0.4).abs() < 1e-9,
+        "le snapshot porte la valeur DB"
+    );
+
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// La réconciliation paresseuse : flag levé + DB en santé → overrides
+/// appliqués, flag baissé ; flag levé + DB injoignable → flag RESTE levé
+/// (retenté au tick suivant) ; flag bas → aucun travail.
+#[tokio::test]
+async fn reconcile_converge_le_mode_degrade() {
+    use std::sync::atomic::Ordering;
+
+    let Some(bench) = bench_api(&[], Arc::new(common::StubProcessor)).await else { return };
+    doc_ia::settings::upsert_setting(
+        bench.state.pool(),
+        "docia_result_retention_days",
+        &json!(30),
+        "admin-console",
+    )
+    .await
+    .expect("upsert app_settings");
+
+    // Dégradé simulé : flag levé, snapshot à la valeur défaut.
+    bench.state.settings_degraded.store(true, Ordering::Relaxed);
+    doc_ia::settings::reconcile_if_degraded(&bench.state).await;
+    assert!(
+        !bench.state.settings_degraded.load(Ordering::Relaxed),
+        "DB en santé : flag baissé"
+    );
+    assert_eq!(
+        bench.state.settings_snapshot().docia_result_retention_days,
+        30,
+        "override appliqué par la réconciliation"
+    );
+
+    // Flag bas : reconcile est un no-op (pas de re-lecture).
+    doc_ia::settings::reconcile_if_degraded(&bench.state).await;
+    assert!(!bench.state.settings_degraded.load(Ordering::Relaxed));
+
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// L'ajustement de concurrence à chaud : croissance (add_permits),
+/// réduction (forget — les permis en vol ne sont pas révoqués),
+/// plancher 1 (0 permis = worker bloqué pour toujours).
+#[tokio::test]
+async fn ajuster_concurrence_croit_et_decroit() {
+    let Some(bench) = bench_api(&[], Arc::new(common::StubProcessor)).await else { return };
+    assert_eq!(bench.state.semaphore.available_permits(), 1, "défaut spec §5.2");
+
+    bench.state.ajuster_concurrence(3);
+    assert_eq!(bench.state.semaphore.available_permits(), 3);
+
+    bench.state.ajuster_concurrence(2);
+    assert_eq!(bench.state.semaphore.available_permits(), 2);
+
+    bench.state.ajuster_concurrence(0);
+    assert_eq!(bench.state.semaphore.available_permits(), 1, "plancher 1");
+
+    common::teardown_db(&bench.db_name).await;
 }
