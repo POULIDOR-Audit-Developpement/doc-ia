@@ -57,6 +57,10 @@ pub struct AppState {
     /// de guard maintenu across `.await`) ; écriture : PUT settings (Task 8)
     /// et overrides DB ([`crate::settings::apply_db_overrides`]).
     pub settings: RwLock<RuntimeSettings>,
+    /// Sérialisation des ÉCRITURES de réglages (M-2, revue mineurs) : deux
+    /// PUT simultanés lisaient la même cible dans apply_db_overrides et
+    /// ajustaient chacun leur diff de permis. Les GET ne le prennent pas.
+    pub settings_write: tokio::sync::Mutex<()>,
     /// Mode dégradé réglages (spec §5.2) : levé au boot si la lecture des
     /// overrides DB a échoué (DB absente ou migration 110 pas encore
     /// appliquée) — baissé par la réconciliation paresseuse
@@ -84,6 +88,7 @@ impl AppState {
             processor,
             semaphore: Arc::new(Semaphore::new(permits)),
             settings: RwLock::new(RuntimeSettings::from_config(&cfg)),
+            settings_write: tokio::sync::Mutex::new(()),
             settings_degraded: AtomicBool::new(false),
         })
     }

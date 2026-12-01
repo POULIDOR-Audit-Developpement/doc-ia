@@ -234,13 +234,18 @@ impl RuntimeSettings {
 // ---------------------------------------------------------------------------
 
 /// Upsert d'un override (PUT settings, Task 8 — la validation a déjà eu
-/// lieu ; `updated_by` = sub du token admin).
-pub async fn upsert_setting(
-    pool: &sqlx::PgPool,
+/// lieu ; `updated_by` = sub du token admin). `E` générique (pool OU
+/// transaction) : M-1 (revue mineurs) — les upserts d'un PUT passent dans
+/// UNE transaction (échec DB = PUT sans aucune écriture partielle).
+pub async fn upsert_setting<'e, E>(
+    conn: E,
     key: &str,
     value: &Value,
     updated_by: &str,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     sqlx::query(
         "INSERT INTO app_settings (key, value, updated_by) VALUES ($1, $2::jsonb, $3) \
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
@@ -249,7 +254,7 @@ pub async fn upsert_setting(
     .bind(key)
     .bind(value)
     .bind(updated_by)
-    .execute(pool)
+    .execute(conn)
     .await
     .map(|_| ())
 }

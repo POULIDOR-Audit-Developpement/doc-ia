@@ -529,6 +529,18 @@ async fn post_persiste_requested_by() {
 /// skipped (warning `texte_insuffisant`). Retourne les ids.
 async fn amorce_diagnostics(bench: &common::BenchApi) -> (String, String, String) {
     let id_done = soumet_et_termine(bench).await;
+    // M-8 : durée CONTRÔLÉE sur l'analyse done (créée il y a 2 h, terminée
+    // il y a 1 h 58 min → 120 s pile) — l'avg des stats est épinglé au
+    // lieu d'un simple is_number (une régression de l'EXTRACT passerait
+    // sinon inaperçue).
+    sqlx::query(
+        "UPDATE analyses SET created_at = NOW() - interval '2 hours', \
+         finished_at = NOW() - interval '118 minutes' WHERE id = $1",
+    )
+    .bind(&id_done)
+    .execute(&bench.pool)
+    .await
+    .expect("backdate durée contrôlée");
     let id_err = soumet(bench).await;
     sqlx::query(
         "UPDATE analyses SET status='error', error='fichier_source_introuvable', \
@@ -700,6 +712,8 @@ async fn jobs_shape_et_compteurs() {
     assert_eq!(body["counts"]["done"], 1);
     assert_eq!(body["counts"]["running"], 0);
     assert_eq!(body["counts"]["error"], 0);
+    eprintln!("DEBUG jobs body = {body}");
+    assert_eq!(body["limit"], 100, "plafond SELECT annoncé dans la réponse (M-5)");
     let items = body["items"].as_array().expect("items");
     assert_eq!(items.len(), 2, "les deux jobs : {body}");
     for champ in ["id", "analysis_id", "state", "attempts", "next_attempt_at", "updated_at"] {
@@ -740,7 +754,11 @@ async fn stats_agregats() {
     assert_eq!(body["last_24h"]["total"], 4, "toutes créées à l'instant");
     assert_eq!(body["last_24h"]["done"], 1);
     assert_eq!(body["last_24h"]["error"], 1);
-    assert!(body["avg_duration_secs"].is_number(), "{body}");
+    let avg = body["avg_duration_secs"].as_f64().expect("avg numérique");
+    assert!(
+        (avg - 120.0).abs() < 1.0,
+        "avg = la seule durée done, contrôlée à 120 s : {avg}"
+    );
     let rate = body["error_rate"].as_f64().expect("error_rate numérique");
     assert!(
         (rate - 1.0 / 3.0).abs() < 1e-9,
