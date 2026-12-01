@@ -430,6 +430,9 @@ async fn admin_jobs(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Res
             "updated_at": updated.to_rfc3339(),
         })).collect::<Vec<_>>(),
         "counts": Value::Object(counts),
+        // M-5 (revue mineurs) : le plafond SELECT annoncé dans la réponse
+        // (le front ne le consomme pas encore, la spec §5.4 l'annonce).
+        "limit": 100,
     }))
     .into_response()
 }
@@ -613,6 +616,11 @@ async fn admin_settings_put(
     Json(body): Json<Value>,
 ) -> Response {
     let _ = guard;
+    // M-2 (revue mineurs) : sérialisation des écritures de réglages — deux
+    // PUT simultanés lisaient le même `ancien` dans apply_db_overrides et
+    // appliquaient chacun leur diff de permis (désynchronisation). La
+    // console est mono-admin : un simple Mutex d'écriture suffit.
+    let _ecriture = state.settings_write.lock().await;
     let Some(demandes) = body.as_object() else {
         return erreur(StatusCode::UNPROCESSABLE_ENTITY, "objet {clé: valeur} attendu");
     };
@@ -641,12 +649,24 @@ async fn admin_settings_put(
         )
             .into_response();
     }
-    // 2. Upserts tracés + logs avant → après.
+    // 2. Upserts tracés (M-1 : dans UNE transaction — échec DB = aucune
+    // écriture partielle) + logs avant → après.
     let avant = state.settings_snapshot();
     let updated_by = user.user.sub.clone();
     let mut updated: Vec<String> = Vec::new();
+    let mut tx = match state.pool().begin().await {
+        Ok(tx) => tx,
+        Err(err) => {
+            error!("❌ PUT settings : transaction : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+    };
     for (key, value) in demandes {
-        if let Err(err) = crate::settings::upsert_setting(state.pool(), key, value, &updated_by).await
+        if let Err(err) =
+            crate::settings::upsert_setting(&mut *tx, key, value, &updated_by).await
         {
             error!("❌ PUT settings ({key}) : upsert : {err}");
             return erreur(
@@ -660,6 +680,13 @@ async fn admin_settings_put(
             tracing::info!("⚙️ Réglage {key} modifié (par {updated_by})");
         }
         updated.push(key.clone());
+    }
+    if let Err(err) = tx.commit().await {
+        error!("❌ PUT settings : commit : {err}");
+        return erreur(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Opération impossible : {err}"),
+        );
     }
     // 3. Rebuild + swap du snapshot (ajuste le permis de concurrence).
     if let Err(err) = crate::settings::apply_db_overrides(&state).await {

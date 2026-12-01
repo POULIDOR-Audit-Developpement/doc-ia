@@ -169,7 +169,13 @@ async fn worker_loop(state: Arc<AppState>, processor: Arc<dyn Processor>) {
     loop {
         // Réglages : réconciliation paresseuse si mode dégradé (no-op si le
         // flag est bas — un simple AtomicBool check par tick, spec §5.2).
-        crate::settings::reconcile_if_degraded(&state).await;
+        // M-3 (revue mineurs) : isolée comme les autres ticks — un jour un
+        // parsing ajouté dans apply_db_overrides ne doit pas tuer le worker
+        // silencieusement.
+        let _ = isolated(AssertUnwindSafe(crate::settings::reconcile_if_degraded(
+            &state,
+        )))
+        .await;
         let _ = isolated(AssertUnwindSafe(run_once(
             &state,
             processor.clone(),
