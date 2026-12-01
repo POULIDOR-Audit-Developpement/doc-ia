@@ -20,9 +20,12 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use std::collections::BTreeMap;
+
 use doc_ia::config::Config;
 use doc_ia::ollama::{parse_llm_json, OllamaClient, OllamaError};
 use doc_ia::prompt::build_prompt;
+use doc_ia::settings::RuntimeSettings;
 use doc_ia::types::{CategorySpec, FieldSpec, FieldType, Profile};
 
 /// Profil de test (brief) : 1 catégorie + 2 champs (titre:text,
@@ -71,7 +74,7 @@ fn cfg() -> Config {
 #[tokio::test]
 async fn chat_json_poste_le_format_force_et_parse_le_contenu() {
     let serveur = MockServer::start().await;
-    let (systeme, utilisateur) = build_prompt(&profil(), TEXTE);
+    let (systeme, utilisateur) = build_prompt(&profil(), TEXTE, &RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new())));
     // Contract-test du REQUÊTE : JSON forcé + prompt aux bons rôles.
     Mock::given(method("POST"))
         .and(path("/api/chat"))
@@ -201,7 +204,7 @@ async fn contenu_non_json_est_une_erreur_gardee() {
 
 #[test]
 fn prompt_systeme_liste_fermee_champs_et_abstention() {
-    let (systeme, _) = build_prompt(&profil(), TEXTE);
+    let (systeme, _) = build_prompt(&profil(), TEXTE, &RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new())));
     // Rôle documentaire.
     assert!(systeme.contains("documentaire"), "rôle attendu : {systeme}");
     // Liste FERMÉE : code + label + description de chaque catégorie.
@@ -228,7 +231,7 @@ fn prompt_systeme_liste_fermee_champs_et_abstention() {
 #[test]
 fn prompt_utilisateur_encadre_le_texte_en_json() {
     let texte = "TEXTE avec \"guillemets\" et\nretour à la ligne";
-    let (_, utilisateur) = build_prompt(&profil(), texte);
+    let (_, utilisateur) = build_prompt(&profil(), texte, &RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new())));
     assert!(
         utilisateur.starts_with("<document>") && utilisateur.trim_end().ends_with("</document>"),
         "texte entre balises attendu : {utilisateur:?}"
@@ -256,7 +259,7 @@ fn prompt_exemple_few_shot_est_un_json_conforme_au_schema() {
     // — les deux modèles testés (LFM2.5, puis Qwen3) recopiaient cette
     // structure cassée et la garde rejetait tout. L'exemple few-shot DOIT
     // être un JSON VALIDE, conforme au schéma attendu par `parse_llm_json`.
-    let (systeme, _) = build_prompt(&profil(), TEXTE);
+    let (systeme, _) = build_prompt(&profil(), TEXTE, &RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new())));
     const MARQUEUR: &str = "Exemple de réponse attendue";
     let exemple = systeme
         .split(MARQUEUR)

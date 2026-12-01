@@ -19,6 +19,7 @@ pub mod ollama;
 pub mod processor;
 pub mod prompt;
 pub mod routes;
+pub mod settings;
 pub mod state;
 pub mod types;
 pub mod validation;

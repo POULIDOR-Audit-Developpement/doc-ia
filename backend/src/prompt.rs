@@ -18,6 +18,7 @@
 
 use serde_json::json;
 
+use crate::settings::{RuntimeSettings, PROMPT_SYSTEM_DEFAULT};
 use crate::types::Profile;
 
 /// Balises encadrant le texte documentaire dans le prompt utilisateur.
@@ -25,52 +26,40 @@ const OUVERTURE_DOCUMENT: &str = "<document>";
 const FERMETURE_DOCUMENT: &str = "</document>";
 
 /// Construit la paire (prompt système, prompt utilisateur) pour une
-/// analyse : la liste fermée du profil est injectée verbatim (code,
-/// label, description, type de champ) — aucune catégorie de libre.
-pub fn build_prompt(profile: &Profile, text: &str) -> (String, String) {
-    // ── Système : rôle + taxonomie fermée + schéma + abstention ──
-    let mut systeme = String::from(
-        "Tu es un assistant documentaire pour la GED du parc POULIDOR : \
-         tu classes des documents et tu extrait les champs demandés.\n\n",
-    );
-    systeme.push_str("Catégories possibles (liste FERMÉE — n'utilise JAMAIS un code hors de cette liste, même s'il te semble pertinent) :\n");
+/// analyse (Task 4/plan 2026-12-01-console-admin, spec §5.3) : le SYSTÈME
+/// vient du template éditable [`RuntimeSettings::docia_prompt_system`]
+/// (défaut [`PROMPT_SYSTEM_DEFAULT`] = l'ancien texte statique), avec les
+/// placeholders `{categories}` / `{fields}` remplacés par les listes rendues
+/// de la taxonomie fermée du profil — la structure du prompt ne peut pas
+/// perdre la liste fermée (validation au PUT, [`crate::settings`]). La
+/// partie UTILISATEUR est inchangée : texte JSON-échappé entre balises.
+pub fn build_prompt(profile: &Profile, text: &str, settings: &RuntimeSettings) -> (String, String) {
+    // ── Blocs rendus : catégories (code, label, description) + champs ──
+    let mut categories = String::new();
     for categorie in &profile.categories {
         let description = categorie
             .description
             .as_deref()
             .unwrap_or("sans description");
-        systeme.push_str(&format!(
+        categories.push_str(&format!(
             "- code \"{}\" ({} : {})\n",
             categorie.code, categorie.label, description
         ));
     }
-    systeme.push_str("\nChamps à extraire :\n");
+    let mut champs = String::new();
     for champ in &profile.fields {
         let description = champ.description.as_deref().unwrap_or("sans description");
-        systeme.push_str(&format!(
+        champs.push_str(&format!(
             "- \"{}\" (type : {:?}) : {}\n",
             champ.name, champ.ftype, description
         ));
     }
-    systeme.push_str(
-        "\nConsignes :\n\
-         - Réponds UNIQUEMENT en JSON valide : UN SEUL objet racine avec DEUX clés \
-         \"classification\" et \"fields\", exactement ce schéma : \
-         {\"classification\":[{\"code\":\"<code>\"|null,\"confidence\":<0.0-1.0>,\
-         \"alternates\":[{\"code\":\"<code>\",\"confidence\":<0.0-1.0>}]}],\
-         \"fields\":{\"<nom>\":{\"value\":\"<valeur>\"|null,\"confidence\":<0.0-1.0>}}} ;\n\
-         - les codes (principal, alternates) viennent EXCLUSIVEMENT de la liste fermée ci-dessus ;\n\
-         - si tu n'es pas certain d'une catégorie, réponds \"code\": null avec confidence ≤ 0.3 ;\n\
-         - si un champ est introuvable dans le texte, réponds \"value\": null ;\n\
-         - les champs de type Date sont au format YYYY-MM-DD (sinon null) ;\n\
-         - n'invente jamais de contenu absent du document.\n\
-         \n\
-         Exemple de réponse attendue (FORMAT SEUL — ne recopie JAMAIS les \
-         valeurs de l'exemple, uniquement la structure) :\n\
-         {\"classification\":[{\"code\":\"contrat\",\"confidence\":0.9,\
-         \"alternates\":[{\"code\":\"contrat\",\"confidence\":0.5}]}],\
-         \"fields\":{\"titre\":{\"value\":\"Contrat de travail\",\"confidence\":0.8}}}\n",
-    );
+
+    // ── Système : template éditable + injection des deux listes ──
+    let systeme = settings
+        .docia_prompt_system
+        .replace("{categories}", &categories)
+        .replace("{fields}", &champs);
 
     // ── Utilisateur : le texte, JSON-échappé, entre balises ──
     // json! échappe guillemets, retours ligne et tout caractère de

@@ -120,7 +120,8 @@ impl Processor for TextV1 {
         //    refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS
         //    texte seul (miroir ged-am `vision_chat`) ; 5xx/timeout → pas
         //    de retry (Other, retryable côté worker).
-        let (systeme, utilisateur) = build_prompt(profile, &texte);
+        let (systeme, utilisateur) =
+            build_prompt(profile, &texte, &crate::settings::RuntimeSettings::from_config(&self.cfg));
         let images_b64: Vec<String> = image
             .as_ref()
             .map(|(_, bytes)| base64::engine::general_purpose::STANDARD.encode(bytes))
