@@ -149,6 +149,75 @@ async fn migration_100_analyses_jobs_constraints_and_roundtrip() {
     teardown_db(&db.name).await;
 }
 
+/// Migration `110_docia_settings.sql` (Task 1, plan 2026-12-01-console-admin)
+/// — table `app_settings` + colonne `analyses.requested_by` :
+/// - `app_settings(key TEXT PK, value JSONB NOT NULL, updated_by TEXT NOT NULL,
+///   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())` : INSERT/round-trip ;
+/// - `analyses.requested_by TEXT NULL` : NULL par défaut (existant),
+///   round-trip d'une valeur posée (sub du service-account).
+#[tokio::test]
+async fn migration_110_settings_et_requested_by() {
+    let Some(db) = setup_test_db().await else { return };
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+
+    // 1. Table app_settings : INSERT + round-trip (PK sur key, defaults).
+    sqlx::query(
+        "INSERT INTO app_settings (key, value, updated_by) \
+         VALUES ('docia_temperature', $1::jsonb, 'admin-console')",
+    )
+    .bind(json!(0.4))
+    .execute(&pool)
+    .await
+    .expect("INSERT app_settings");
+    let row: (serde_json::Value, String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT value, updated_by, updated_at FROM app_settings WHERE key = 'docia_temperature'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("lecture app_settings");
+    assert_eq!(row.0, json!(0.4), "value JSONB relu tel quel");
+    assert_eq!(row.1, "admin-console", "updated_by relu");
+    let ecart = (chrono::Utc::now() - row.2).num_seconds().abs();
+    assert!(ecart < 60, "défaut updated_at = NOW() (écart {ecart} s)");
+
+    // 2. PK sur key : doublon rejeté.
+    let doublon = sqlx::query(
+        "INSERT INTO app_settings (key, value, updated_by) \
+         VALUES ('docia_temperature', $1::jsonb, 'x')",
+    )
+    .bind(json!(0.5))
+    .execute(&pool)
+    .await;
+    assert!(doublon.is_err(), "PK app_settings.key : doublon rejeté");
+
+    // 3. analyses.requested_by : NULL par défaut, round-trip d'une valeur.
+    sqlx::query("INSERT INTO analyses (id, profile) VALUES ('a-req', $1::jsonb)")
+        .bind(json!({"categories": [], "fields": []}))
+        .execute(&pool)
+        .await
+        .expect("INSERT analysis (requested_by absent)");
+    let nul: (Option<String>,) =
+        sqlx::query_as("SELECT requested_by FROM analyses WHERE id = 'a-req'")
+            .fetch_one(&pool)
+            .await
+            .expect("lecture requested_by");
+    assert!(nul.0.is_none(), "requested_by NULL par défaut (existant)");
+    sqlx::query("UPDATE analyses SET requested_by = 'doc-ia.ged-am' WHERE id = 'a-req'")
+        .execute(&pool)
+        .await
+        .expect("UPDATE requested_by");
+    let pose: (Option<String>,) =
+        sqlx::query_as("SELECT requested_by FROM analyses WHERE id = 'a-req'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pose.0.as_deref(), Some("doc-ia.ged-am"));
+
+    pool.close().await;
+    teardown_db(&db.name).await;
+}
+
 /// Non-régression du 29/11/2026 : le runner socle saute par NUMÉRO de
 /// version seul (`schema_migrations.version`) — en prod, la base avait
 /// déjà la `001_create_items.sql` du crate socle, si bien que l'ancien
