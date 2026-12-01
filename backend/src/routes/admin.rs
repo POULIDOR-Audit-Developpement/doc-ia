@@ -39,7 +39,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::{error, info, warn};
 
 use hub_client::auth::{
@@ -63,6 +63,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route_layer(Extension(require_service_account()));
     let console = Router::new()
         .route("/api/v1/admin/analyses", get(admin_analyses))
+        .route("/api/v1/admin/analyses/{id}", get(admin_analyse_detail))
         .route_layer(Extension(require_role(RoleLevel::ADMIN)));
     m2m.merge(console).with_state(state)
 }
@@ -255,55 +256,64 @@ async fn reprocess(
 // GET /api/v1/admin/analyses (Task 11) — liste console admin
 // ---------------------------------------------------------------------------
 
-/// Filtre de requête `?status=` (optionnel) — les valeurs hors enum CHECK
-/// ne matchent aucune ligne (WHERE strict), la console liste les 5 états
-/// connus dans son sélecteur.
+/// Filtres de requête de la liste console (Task 6, plan 2026-12-01-
+/// console-admin, spec §5.4) : statut, recherche par préfixe d'id,
+/// appelant, pagination (`limit` défaut 50 cap 100, `offset`).
 #[derive(Debug, Deserialize)]
-struct FiltreStatut {
+struct FiltreListe {
     status: Option<String>,
+    q: Option<String>,
+    requested_by: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
-/// GET /api/v1/admin/analyses?status= — SELECT des 100 dernières analyses
-/// (id, status, processor, created_at, finished_at), ordre `created_at
-/// DESC`, filtre statut optionnel. Route INTERNE de la console (hors
-/// contrat M2M) : le shape minimal suffit — le détail d'une analyse reste
-/// l'affaire du POST/GET M2M (`/api/v1/analyses/{id}`).
+/// GET /api/v1/admin/analyses — liste console ENRICHIE + paginée (Task 6,
+/// spec §5.4) : diagnostics (`error`, premier warning), durée SQL,
+/// appelant (`requested_by`), `total` absolu (COUNT OVER) indépendant de
+/// la page — le plafond dur « 100 dernières » de v0.1 disparaît.
 async fn admin_analyses(
     State(state): State<Arc<AppState>>,
-    Query(filtre): Query<FiltreStatut>,
+    Query(filtre): Query<FiltreListe>,
     guard: RoleGuard,
 ) -> Response {
     let _ = guard; // rôle app admin déjà validé par le gate socle (route_layer)
-    let ligne = sqlx::query_as::<
+    let limit = filtre.limit.unwrap_or(50).clamp(1, 100);
+    let offset = filtre.offset.unwrap_or(0).max(0);
+    let rows = sqlx::query_as::<
         _,
         (
             String,
             String,
             Option<String>,
+            Option<String>,
+            DateTime<Utc>,
             DateTime<Utc>,
             Option<DateTime<Utc>>,
+            Option<f64>,
+            Option<String>,
+            Option<String>,
+            i64,
         ),
-    >;
-    let rows = match filtre.status.as_deref() {
-        Some(statut) => {
-            ligne(
-                "SELECT id, status, processor, created_at, finished_at \
-                 FROM analyses WHERE status = $1 \
-                 ORDER BY created_at DESC LIMIT 100",
-            )
-            .bind(statut)
-            .fetch_all(state.pool())
-            .await
-        }
-        None => {
-            ligne(
-                "SELECT id, status, processor, created_at, finished_at \
-                 FROM analyses ORDER BY created_at DESC LIMIT 100",
-            )
-            .fetch_all(state.pool())
-            .await
-        }
-    };
+    >(
+        "SELECT id, status, processor, requested_by, created_at, updated_at, finished_at, \
+         EXTRACT(EPOCH FROM (finished_at - created_at))::float8 AS duration_secs, \
+         error, result->'warnings'->>0 AS warning, \
+         COUNT(*) OVER() AS total \
+         FROM analyses \
+         WHERE ($1::text IS NULL OR status = $1) \
+           AND ($2::text IS NULL OR id LIKE $2 || '%') \
+           AND ($3::text IS NULL OR requested_by = $3) \
+         ORDER BY created_at DESC \
+         LIMIT $4 OFFSET $5",
+    )
+    .bind(filtre.status.as_deref())
+    .bind(filtre.q.as_deref())
+    .bind(filtre.requested_by.as_deref())
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(state.pool())
+    .await;
     match rows {
         Err(err) => {
             error!("❌ Liste admin analyses : {err}");
@@ -313,19 +323,112 @@ async fn admin_analyses(
             )
         }
         Ok(rows) => {
+            // Total = COUNT OVER de la première ligne (toutes identiques) ;
+            // liste vide → 0.
+            let total = rows.first().map(|(_, _, _, _, _, _, _, _, _, _, t)| *t).unwrap_or(0);
             let analyses: Vec<_> = rows
                 .into_iter()
-                .map(|(id, status, processor, created_at, finished_at)| {
-                    json!({
-                        "id": id,
-                        "status": status,
-                        "processor": processor,
-                        "created_at": created_at.to_rfc3339(),
-                        "finished_at": finished_at.map(|t| t.to_rfc3339()),
-                    })
-                })
+                .map(
+                    |(id, status, processor, requested_by, created_at, updated_at, finished_at, duration, error, warning, _)| {
+                        json!({
+                            "id": id,
+                            "status": status,
+                            "processor": processor,
+                            "requested_by": requested_by,
+                            "created_at": created_at.to_rfc3339(),
+                            "updated_at": updated_at.to_rfc3339(),
+                            "finished_at": finished_at.map(|t| t.to_rfc3339()),
+                            "duration_secs": duration,
+                            "error": error,
+                            "warning": warning,
+                        })
+                    },
+                )
                 .collect();
-            Json(analyses).into_response()
+            Json(json!({
+                "items": analyses,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+            }))
+            .into_response()
         }
+    }
+}
+
+/// GET /api/v1/admin/analyses/{id} — détail COMPLET console (Task 6, spec
+/// §5.4) : profil de l'app appelante, résultat (classification + champs +
+/// texte), warnings, cause d'erreur, durées. Lève le 403 de v0.1 : un
+/// admin HUMAIN peut enfin vérifier ce que le service a répondu à une app
+/// (le GET M2M `/api/v1/analyses/{id}` reste gated service-account,
+/// inchangé). 404 si inconnu.
+async fn admin_analyse_detail(
+    State(state): State<Arc<AppState>>,
+    Path(analysis_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let _ = guard;
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Value,
+            Option<Value>,
+            Value,
+            Option<String>,
+            DateTime<Utc>,
+            DateTime<Utc>,
+            Option<DateTime<Utc>>,
+            Option<f64>,
+        ),
+    >(
+        "SELECT id, status, processor, requested_by, profile, result, warnings, error, \
+         created_at, updated_at, finished_at, \
+         EXTRACT(EPOCH FROM (finished_at - created_at))::float8 AS duration_secs \
+         FROM analyses WHERE id = $1",
+    )
+    .bind(&analysis_id)
+    .fetch_optional(state.pool())
+    .await;
+    match row {
+        Err(err) => {
+            error!("❌ Détail admin analyse {analysis_id} : {err}");
+            erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            )
+        }
+        Ok(None) => erreur(StatusCode::NOT_FOUND, "Analyse introuvable"),
+        Ok(Some((
+            id,
+            status,
+            processor,
+            requested_by,
+            profile,
+            result,
+            warnings,
+            error,
+            created_at,
+            updated_at,
+            finished_at,
+            duration,
+        ))) => Json(json!({
+            "id": id,
+            "status": status,
+            "processor": processor,
+            "requested_by": requested_by,
+            "profile": profile,
+            "result": result,
+            "warnings": warnings,
+            "error": error,
+            "created_at": created_at.to_rfc3339(),
+            "updated_at": updated_at.to_rfc3339(),
+            "finished_at": finished_at.map(|t| t.to_rfc3339()),
+            "duration_secs": duration,
+        }))
+        .into_response(),
     }
 }

@@ -234,37 +234,54 @@ async fn admin_liste_les_analyses_recentes_avec_filtre_statut() {
     let admin = common::token_for(&bench.key, "admin-console", "admin");
 
     // Sans filtre : les deux analyses, created_at DESC (pending soumise en
-    // dernier → première ligne).
+    // dernier → première ligne). Shape paginé (Task 6, spec §5.4).
     let req = request("GET", "/api/v1/admin/analyses", Some(&admin), None);
     let (status, body) = serve(bench.router.clone(), req).await;
     assert_eq!(status, StatusCode::OK, "body : {body}");
-    let rows = body.as_array().expect("la liste est un tableau JSON");
+    assert_eq!(body["total"], 2, "total absolu : {body}");
+    assert_eq!(body["limit"], 50, "limit par défaut 50");
+    assert_eq!(body["offset"], 0);
+    let rows = body["items"].as_array().expect("items est un tableau");
     assert_eq!(rows.len(), 2, "les deux analyses : {body}");
-    for champ in ["id", "status", "processor", "created_at", "finished_at"] {
+    for champ in [
+        "id", "status", "processor", "requested_by", "created_at", "updated_at",
+        "finished_at", "duration_secs", "error", "warning",
+    ] {
         assert!(rows[0].get(champ).is_some(), "champ {champ} présent : {body}");
     }
     assert_eq!(rows[0]["id"], id_pending.as_str(), "created_at DESC : {body}");
     assert_eq!(rows[0]["status"], "pending");
     assert_eq!(rows[0]["finished_at"], Value::Null, "pending non terminée");
+    assert_eq!(
+        rows[0]["requested_by"], "ged-am",
+        "appelant tracé par le POST (Task 5)"
+    );
     assert_eq!(rows[1]["id"], id_done.as_str());
     assert_eq!(rows[1]["status"], "done");
     assert!(rows[1]["finished_at"].is_string(), "done horodatée : {body}");
+    assert!(
+        rows[1]["duration_secs"].is_number(),
+        "durée calculée côté SQL : {body}"
+    );
 
     // Filtre ?status=done : la ligne done seule, même shape.
     let req = request("GET", "/api/v1/admin/analyses?status=done", Some(&admin), None);
     let (status, body) = serve(bench.router.clone(), req).await;
     assert_eq!(status, StatusCode::OK, "body : {body}");
-    let rows = body.as_array().expect("la liste est un tableau JSON");
+    let rows = body["items"].as_array().expect("items est un tableau");
     assert_eq!(rows.len(), 1, "filtre statut : {body}");
     assert_eq!(rows[0]["id"], id_done.as_str());
     common::teardown_db(&bench.db_name).await;
 }
 
+/// Pagination (Task 6, spec §5.4) : défaut 50, cap 100, total absolu
+/// indépendant de la page — le plafond dur « 100 dernières » de v0.1
+/// disparaît (offset navigue tout l'historique).
 #[tokio::test]
-async fn admin_liste_plafonne_a_100_lignes() {
+async fn admin_liste_paginee_defaut_50_cap_100_total() {
     let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
-    // 105 inserts directs (le plafond SELECT est une clause SQL — pas besoin
-    // de 105 POST multipart pour la prouver). `profile` NOT NULL : JSON vide.
+    // 105 inserts directs (pas besoin de 105 POST multipart). `profile`
+    // NOT NULL : JSON vide.
     for n in 0..105 {
         sqlx::query("INSERT INTO analyses (id, processor, profile) VALUES ($1, 'text-v1', '{}'::jsonb)")
             .bind(format!("analyse-{n:03}"))
@@ -273,11 +290,37 @@ async fn admin_liste_plafonne_a_100_lignes() {
             .expect("insert d'amorce");
     }
     let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    // Défaut : 50 items, total 105.
     let req = request("GET", "/api/v1/admin/analyses", Some(&admin), None);
     let (status, body) = serve(bench.router.clone(), req).await;
     assert_eq!(status, StatusCode::OK, "body : {body}");
-    let rows = body.as_array().expect("la liste est un tableau JSON");
-    assert_eq!(rows.len(), 100, "SELECT recent 100 : {body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 50, "défaut 50 : {body}");
+    assert_eq!(body["total"], 105);
+
+    // ?limit=100 : cap 100 (200 écrasé au cap), total 105.
+    let req = request(
+        "GET",
+        "/api/v1/admin/analyses?limit=200",
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["limit"], 100, "cap 100");
+    assert_eq!(body["items"].as_array().unwrap().len(), 100);
+
+    // offset navigue au-delà du plafond v0.1 : page 3 (offset 100) → 5.
+    let req = request(
+        "GET",
+        "/api/v1/admin/analyses?limit=100&offset=100",
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 5);
+    assert_eq!(body["total"], 105);
     common::teardown_db(&bench.db_name).await;
 }
 
@@ -474,5 +517,165 @@ async fn post_persiste_requested_by() {
             .await
             .expect("lecture requested_by");
     assert_eq!(requested_by.as_deref(), Some("ged-am"), "sub du token tracé");
+    common::teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 6 (spec §5.4) — diagnostics en liste (error/warning) + filtres
+// q/requested_by + DÉTAIL admin (lève le 403 console de v0.1).
+// ---------------------------------------------------------------------------
+
+/// Amorce trois analyses : done (résultat complet), error (cause),
+/// skipped (warning `texte_insuffisant`). Retourne les ids.
+async fn amorce_diagnostics(bench: &common::BenchApi) -> (String, String, String) {
+    let id_done = soumet_et_termine(bench).await;
+    let id_err = soumet(bench).await;
+    sqlx::query(
+        "UPDATE analyses SET status='error', error='fichier_source_introuvable', \
+         finished_at=NOW() WHERE id = $1",
+    )
+    .bind(&id_err)
+    .execute(&bench.pool)
+    .await
+    .expect("analyse en erreur");
+    let id_skip = soumet(bench).await;
+    sqlx::query(
+        "UPDATE analyses SET status='skipped', \
+         result='{\"classification\":[],\"fields\":{},\"warnings\":[\"texte_insuffisant\"]}'::jsonb, \
+         finished_at=NOW() WHERE id = $1",
+    )
+    .bind(&id_skip)
+    .execute(&bench.pool)
+    .await
+    .expect("analyse skipped avec warning");
+    (id_done, id_err, id_skip)
+}
+
+#[tokio::test]
+async fn liste_enrichie_diagnostics_et_filtres() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let (id_done, id_err, id_skip) = amorce_diagnostics(&bench).await;
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    // Toutes : les diagnostics remontent (error, warning, durée).
+    let req = request("GET", "/api/v1/admin/analyses", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let rows = body["items"].as_array().expect("items");
+    assert_eq!(body["total"], 3);
+    let ligne = |id: &str| -> Value {
+        rows.iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("ligne {id} absente : {body}"))
+            .clone()
+    };
+    assert_eq!(
+        ligne(&id_err)["error"],
+        "fichier_source_introuvable",
+        "cause d'échec en colonne"
+    );
+    assert_eq!(
+        ligne(&id_skip)["warning"],
+        "texte_insuffisant",
+        "premier warning en colonne"
+    );
+    assert_eq!(ligne(&id_done)["error"], Value::Null);
+    assert!(
+        ligne(&id_done)["duration_secs"].is_number(),
+        "durée SQL calculée"
+    );
+
+    // ?q= : préfixe d'id (console : recherche).
+    let prefixe = &id_err[..8];
+    let req = request(
+        "GET",
+        &format!("/api/v1/admin/analyses?q={prefixe}"),
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    let rows = body["items"].as_array().expect("items");
+    assert_eq!(rows.len(), 1, "recherche par préfixe : {body}");
+    assert_eq!(rows[0]["id"], id_err.as_str());
+
+    // ?requested_by= : filtre appelant (une seule app pour l'instant,
+    // le filtre ne doit rien casser et bien filtrer).
+    let req = request(
+        "GET",
+        "/api/v1/admin/analyses?requested_by=ged-am",
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 3);
+    let req = request(
+        "GET",
+        "/api/v1/admin/analyses?requested_by=autre-app",
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 0, "appelant inconnu → vide");
+
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// Le détail console lève le 403 de v0.1 : un ADMIN HUMAIN lit enfin le
+/// résultat complet (profil + result), sans token service-account.
+#[tokio::test]
+async fn detail_complet_sans_403() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet_et_termine(&bench).await;
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    let req = request(
+        "GET",
+        &format!("/api/v1/admin/analyses/{id}"),
+        Some(&admin),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["id"], id.as_str());
+    assert_eq!(body["status"], "done");
+    assert_eq!(body["requested_by"], "ged-am");
+    assert!(
+        body["profile"].is_object(),
+        "profil de l'app appelante exposé : {body}"
+    );
+    assert!(
+        body["result"]["classification"][0]["code"] == "contrat",
+        "résultat complet (classification) : {body}"
+    );
+    assert!(
+        body["result"]["text"].as_str().unwrap_or_default().contains("CONTRAT"),
+        "texte extrait exposé : {body}"
+    );
+    assert!(body["duration_secs"].is_number());
+
+    // Un viewer reste refusé (route console admin strict).
+    let viewer = common::token_for(&bench.key, "bob", "viewer");
+    let req = request(
+        "GET",
+        &format!("/api/v1/admin/analyses/{id}"),
+        Some(&viewer),
+        None,
+    );
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Inconnu → 404.
+    let req = request(
+        "GET",
+        "/api/v1/admin/analyses/id-inconnu",
+        Some(&admin),
+        None,
+    );
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     common::teardown_db(&bench.db_name).await;
 }
