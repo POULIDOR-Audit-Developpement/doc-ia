@@ -204,6 +204,8 @@ impl Config {
             m2m_client_id: get_opt(&lookup, "M2M_CLIENT_ID"),
             m2m_client_secret: get_opt(&lookup, "M2M_CLIENT_SECRET"),
             hub_transfert_enabled: get_bool(&lookup, "HUB_TRANSFERT_ENABLED", false),
+            // Défaut LOCAL doc-ia (adaptation préservée, cf. CHANGELOG 04/12/2026) :
+            // slug réel de la flotte partagée (pas le placeholder OSS « exemple-app »).
             hub_transfert_slug: get_or(&lookup, "HUB_TRANSFERT_SLUG", "file-transfert"),
             uploads_dir: get_or(&lookup, "UPLOADS_DIR", "/app/uploads"),
             debug: get_bool(&lookup, "DEBUG", false),

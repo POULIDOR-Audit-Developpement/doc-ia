@@ -59,6 +59,10 @@ COPY hub-client/migrations /app/hub-client-migrations
 ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
 COPY migrations /app/migrations
 
+# Manifeste dépendances inter-apps (poussé au Hub par sync_state_to_hub,
+# cherché relatif au cwd /app — cf. backend/depends.yaml).
+COPY depends.yaml /app/depends.yaml
+
 COPY --from=builder /build/target/release/doc-ia /usr/local/bin/doc-ia
 
 # Dossiers d'exécution (credentials registry, uploads) — propriété de
