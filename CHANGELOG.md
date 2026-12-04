@@ -1,5 +1,47 @@
 # Changelog - Doc IA
 
+## [0.7.0] - 4 décembre 2026
+
+### 🔧 Montée socle — resync crate hub-client 0.2.0 (fix M2M deadlock, socle 2.44.0)
+
+- Resync de la crate embarquée `backend/hub-client` sur `HUBsocle/rust` 0.2.0
+  (matrice socle 2.44.x) : `APP_SOCLE_TARGET` 2.41.0 → **2.45.1**,
+  `APP_HUB_CLIENT_VERSION` 0.1.0 → **0.2.0** (alignés par `make sync-env`).
+- Contenu du resync :
+  - fix M2M 403 « SA désactivé » : credentials **conservées**, plus aucune
+    réinscription en boucle (deadlock post-approbation — le Hub refusait la
+    réinscription sans le jeton du SA, socle 2.44.0) ; cooldown plafonné 300 s ;
+  - boucle de re-sonde M2M au boot (parité `hub_reconnection_loop`) :
+    rétablissement ≤ ~5 min après une approbation différée ;
+  - santé véridique : `hub_connected` false (statut `degraded`) tant que le
+    mint M2M est refusé — fin du faux vert ;
+  - `M2mError::Shutdown` (variante publique), register idempotent, écritures
+    atomiques des credentials (tmp+rename) ;
+  - commentaires rescrubés OSS (placeholders, sans nom d'app privée).
+- **Adaptation locale préservée** (documentée, cf. config.rs) : défaut
+  `HUB_TRANSFERT_SLUG` = `file-transfert` — slug réel partagé de la flotte,
+  pas le placeholder OSS `exemple-app` du socle (champ inutilisé par le métier
+  doc-ia) ; assertion de défaut du test alignée sur cette valeur conservée.
+- `depends.yaml` ajouté (`backend/depends.yaml`, `depends_on: []` — doc-ia
+  n'appelle aucune app Hub : il EXPOSE l'IA documentaire consommée par ged-am
+  et d'autres, relation déclarée côté appelants) + `COPY depends.yaml /app/`
+  dans `Dockerfile.backend` (poussé au Hub par `sync_state_to_hub`).
+- Volume compose `/app/storage` : la persistance des credentials M2M + cache
+  JWKS était **déjà** en place sous le nom `storage_data` (fix 0.3.2) — parité
+  fonctionnelle avec `hub_shared_state` (ged-am / metier-console). Le volume
+  nommé existant n'est pas renommé (un renommage recréerait un volume vide →
+  perte des credentials prod).
+- Tests : `cargo test` vert des deux crates (hub-client 147 ✅, doc-ia 99 ✅).
+  Note connue : le test métier `stub_offline_erreur_other_source_survit`
+  (tests/test_processor.rs) est instable sous forte charge CPU (race du
+  shutdown wiremock : serveur mock encore à l'écoute après drop →
+  `expect_err` reçoit Ok). Qualifié §A/B : code `src/` + `tests/` identiques
+  avant/après montée, échec non déterministe — pré-existant, hors périmètre
+  resync.
+- Sonde M2M (vague D, prod locale) : register + poussée `is_shared=true` +
+  `depends.yaml` vérifiés dans les logs du process réel au boot ; doc-ia
+  n'ayant aucune dépendance sortante, la sonde se limite au contrat exposé.
+
 ## [0.6.0] - 1er décembre 2026
 
 ### ⚡ GPU RTX 3090 par défaut pour Ollama — analyses vision en secondes

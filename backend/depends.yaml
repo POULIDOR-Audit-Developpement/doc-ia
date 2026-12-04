@@ -1,0 +1,28 @@
+# ============================================================
+# Dépendances inter-apps de Doc IA (slug doc-ia)
+# ============================================================
+# Déclaré au Hub à chaque register par le hub-client Rust
+# (app.rs::sync_state_to_hub → registry.push_depends, best-effort)
+# — alimente le dashboard dépendances du Hub (table app_dependencies).
+#
+# ⚠️ Voyage avec git ET doit être dans l'image : ce fichier vit dans
+# backend/ (contexte de build compose = ./backend) et le
+# Dockerfile.backend fait `COPY depends.yaml /app/depends.yaml`
+# (sync_state_to_hub le cherche relatif au cwd /app).
+#
+# ⚠️ Slugs : TOUJOURS le slug RÉEL au registre du Hub (vérifier par
+# discovery dans le conteneur). La résolution par préfixe du socle
+# (resolve_service_slug) ne sert qu'aux suffixes d'environnement
+# (-ws en atelier).
+#
+# Format :
+# depends_on:
+#   - slug: app-cible              # slug exact partagé par l'app cible
+#     note: "Ce que l'app en fait (endpoint(s) appelé(s), usage)"
+#
+# doc-ia (IS_SHARED=true) n'appelle aucune autre app du Hub : il EXPOSE
+# le service d'IA documentaire (POST/GET /api/v1/analyses) consommé par
+# ged-am et d'autres — la relation inverse est déclarée côté appelants
+# (depends.yaml de ged-am, slug doc-ia). Le LLM local (Ollama) est un
+# conteneur interne du compose, pas un service Hub.
+depends_on: []
