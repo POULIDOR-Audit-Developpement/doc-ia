@@ -2,7 +2,7 @@
 
 Service d'intelligence documentaire du parc POULIDOR : classification documentaire et suggestions de rangement, 100 % auto-hébergé
 
-App fine générée par **INITIALISE v2** — socle POULIDOR `2.39.0`.
+App fine générée par **INITIALISE v2** — socle POULIDOR `2.45.1`.
 
 - API : `http://localhost:46904` (backend Rust, CRUD `/api/items`)
 - Front : `http://localhost:46952` (React + @poulidor/hub-socle)
@@ -16,7 +16,9 @@ docker compose build && docker compose up -d
 curl http://localhost:46904/api/health
 ```
 
-Référence du pattern : `HUBsocle/docs/REFERENCE-APP-FINE.md`.
+> **Prérequis GPU** (analyse vision) : NVIDIA GPU + NVIDIA Container Toolkit/CDI
+> sur l'hôte — cf. « Modèle d'analyse » ci-dessous.
+
 
 ## Modèle d'analyse (vision, v0.4)
 

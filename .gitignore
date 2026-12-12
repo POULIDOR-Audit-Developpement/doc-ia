@@ -126,3 +126,7 @@ socle
 
 # Build Cargo (backend Rust — target/ jamais commité)
 backend/target/
+
+# Locaux uniquement (publication OSS)
+data/
+exports/
