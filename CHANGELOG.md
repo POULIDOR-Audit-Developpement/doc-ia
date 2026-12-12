@@ -1,5 +1,21 @@
 # Changelog - Doc IA
 
+## [0.7.1] - 12 décembre 2026
+
+### 🌐 Préparation publication open source
+
+- **Anonymisation fixtures** : « POULIDOR Audit & Développement » / « Valerian
+  Poulidor » → « ACME Atelier » / « Thomas Bernard » dans `contrat.ps` ; dérivés
+  régénérés selon la procédure documentée (`sample_native.pdf`, `photo.png`,
+  `scan_fallback.pdf`) — propriétés inchangées (texte natif ≥ 20 chars, scan sans
+  couche texte, rendu OCR non vide).
+- **Licence** : ajout `LICENSE` (MIT, aligné sur les en-têtes SPDX du code) ;
+  `.gitignore` complète (`data/`, `exports/`).
+- **README** : version de socle corrigée (`2.45.1`, annoncé `2.39.0`), référence
+  interne `HUBsocle/…` retirée, prérequis GPU ajouté au démarrage.
+- **Tests** : IP fixture `10.50.150.167` → `192.0.2.10` (RFC 5737) dans
+  `ACTIONS/PYTHON/test_allocate_ports.py` — pytest 4/4 verts.
+
 ## [0.7.0] - 4 décembre 2026
 
 ### 🔧 Montée socle — resync crate hub-client 0.2.0 (fix M2M deadlock, socle 2.44.0)
