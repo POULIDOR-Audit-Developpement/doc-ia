@@ -4,8 +4,8 @@ Service d'intelligence documentaire du parc POULIDOR : classification documentai
 
 App fine générée par **INITIALISE v2** — socle POULIDOR `2.45.1`.
 
-- API : `http://localhost:46904` (backend Rust, CRUD `/api/items`)
-- Front : `http://localhost:46952` (React + @poulidor/hub-socle)
+- API : port alloué par le Hub au premier `make sync-env` (pool API 9000–9499, variable `API_PORT`) (backend Rust, CRUD `/api/items`)
+- Front : port alloué par le Hub (pool 4200–4699, HTTPS = `FRONTEND_PORT + 1`) (React + @poulidor/hub-socle)
 
 ## Démarrage
 
@@ -13,7 +13,7 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.45.1`.
 cd frontend && npm install && npm run build && cd ..
 printf 'APP_VERSION=0.1.0\n' > .env && python3 scripts/update_env.py
 docker compose build && docker compose up -d
-curl http://localhost:46904/api/health
+curl "http://localhost:$API_PORT/api/health"
 ```
 
 > **Prérequis GPU** (analyse vision) : NVIDIA GPU + NVIDIA Container Toolkit/CDI

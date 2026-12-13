@@ -1,5 +1,17 @@
 # Changelog - Doc IA
 
+## [0.7.2] - 13 décembre 2026
+
+### 📝 Doc publique — allocation de ports Hub
+
+- README et `.env.example` : ports hérités du sweep INITIALISE v2 (46904/46952/46953)
+  remplacés par la convention réelle — allocation par le Hub au premier `make sync-env`
+  (pool API 9000–9499, frontend 4200–4699, pas de 2 :
+  `FRONTEND_HTTPS_PORT = FRONTEND_PORT + 1`) ; exemples `.env.example` recalés sur
+  9000/4200/4201.
+- Fallbacks `docker-compose.yml` inchangés (inertes tant que le `.env` définit les
+  valeurs — `sync-env` ne réalloue que si absentes).
+
 ## [0.7.1] - 12 décembre 2026
 
 ### 🌐 Préparation publication open source
