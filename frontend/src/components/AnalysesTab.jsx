@@ -40,7 +40,8 @@ const TITLE_TERMINAL =
 // « le résultat courant sera écrasé ». Les erreurs (409…) remontent au parent
 // via onError → hub-alert danger.
 // ---------------------------------------------------------------------------
-export function ReprocessButton({ analyse, onSuccess, onError }) {  const [confirme, setConfirme] = useState(false)
+export function ReprocessButton({ analyse, onSuccess, onError }) {
+  const [confirme, setConfirme] = useState(false)
   const reprocess = useApiMutation({
     endpoint: ({ id }) => `/api/v1/analyses/${id}/reprocess`,
     method: 'POST',
@@ -356,7 +357,9 @@ export default function AnalysesTab() {
       )}
       {noticeCancel && (
         <div className="hub-alert hub-alert-success" role="status">
-          {`Annulation prise en compte — l'analyse ${noticeCancel.id.slice(0, 8)} converge « Annulée ».`}
+          {noticeCancel.immediate
+            ? `Analyse ${noticeCancel.id.slice(0, 8)} annulée.`
+            : `Annulation demandée — l'analyse ${noticeCancel.id.slice(0, 8)} converge « Annulée ».`}
         </div>
       )}
       {erreur && (
@@ -460,7 +463,7 @@ export default function AnalysesTab() {
                         analyse={analyse}
                         onSuccess={(id) => {
                           setErreur(null)
-                          setNoticeCancel({ id })
+                          setNoticeCancel({ id, immediate: analyse.status === 'pending' })
                         }}
                         onError={(err) => {
                           setNotice(null)

@@ -207,8 +207,14 @@ impl Processor for TextV1 {
         // Checkpoint 3 : annulé entre extraction et LLM → sortie gratuite.
         verifier_annulation(cancel)?;
         let valeur = match appel_annulable(
-            &self.ollama,&systeme, &utilisateur, &images_b64, &options, cancel)
-            .await
+            &self.ollama,
+            &systeme,
+            &utilisateur,
+            &images_b64,
+            &options,
+            cancel,
+        )
+        .await
         {
             Ok(valeur) => valeur,
             Err(FluxLlm::Annule) => return Err(ProcessorError::Cancelled),

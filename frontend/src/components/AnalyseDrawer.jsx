@@ -69,7 +69,7 @@ export default function AnalyseDrawer({ id, onClose }) {
     auth: true,
   })
   const [notice, setNotice] = useState(null)
-  const [noticeCancel, setNoticeCancel] = useState(false)
+  const [noticeCancel, setNoticeCancel] = useState(null)
   const [erreur, setErreur] = useState(null)
 
   // Échap referme le drawer (a11y clavier — aucune animation, fermeture sèche).
@@ -135,7 +135,9 @@ export default function AnalyseDrawer({ id, onClose }) {
           )}
           {noticeCancel && (
             <div className="hub-alert hub-alert-success" role="status" style={{ marginTop: 'var(--hub-space-3)' }}>
-              Annulation prise en compte — l&apos;analyse converge « Annulée ».
+              {noticeCancel.immediate
+                ? 'Analyse annulée.'
+                : 'Annulation demandée — l&apos;analyse converge « Annulée ».'}
             </div>
           )}
           {erreur && (
@@ -296,7 +298,7 @@ export default function AnalyseDrawer({ id, onClose }) {
               analyse={detail}
               onSuccess={() => {
                 setErreur(null)
-                setNoticeCancel(true)
+                setNoticeCancel({ immediate: detail.status === 'pending' })
                 // Le statut devient « cancelled » : rafraîchir le détail.
                 detailQuery.refetch()
               }}

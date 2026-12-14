@@ -453,24 +453,11 @@ async fn process_job(
         ))),
     };
 
-    // Annulation TARDIVE (Task 7, plan 2026-12-14) : le token peut avoir
-    // été créé APRÈS le claim (cancel d'une analyse déjà en vol) — le
-    // processeur a lu `cancel=None` et ses checkpoints ne voient rien.
-    // Relecture FRAÎCHE à la persistance : annulé → le résultat est
-    // abandonné, convergence `cancelled` (jamais `done` après un 202 de
-    // cancel).
-    if let Some(token) = state.token_de(analysis_id) {
-        if token.is_cancelled() {
-            info!("🚫 Analyse {analysis_id} : annulation tardive détectée à la persistance");
-            persist_cancelled(state, job_id, analysis_id).await;
-            return;
-        }
-    }
-
     // 5. Persistance selon l'issue du processeur (ruling 5 + plan
-    //    2026-12-14) : Fatal → erreur finale immédiate (et breaker ouvert
-    //    si la classe est IA), Cancelled → état `cancelled` (token retiré),
-    //    Other → retry historique.
+    //    2026-12-14) : chaque finalisation TERMINALE re-vérifie le token
+    //    FRAÎCHEMENT (annulation_tardive — revue finale #2 : le token peut
+    //    avoir été créé après le claim ET après le dernier checkpoint ;
+    //    une analyse annulée en vol ne converge JAMAIS done/error).
     match resultat {
         Ok(output) => {
             persist_success(state, job_id, analysis_id, attempts, &output, settings).await
@@ -492,6 +479,21 @@ async fn process_job(
     }
 }
 
+/// Annulation TARDIVE détectée à la persistance (revue finale #2, plan
+/// 2026-12-14) : relecture FRAÎCHE du registre — la route cancel peut
+/// avoir créé/signalé le token APRÈS le claim et après le dernier
+/// checkpoint (course route/worker de quelques lignes). `true` = la
+/// finalisation appelante doit diverger vers [`persist_cancelled`].
+async fn annulation_tardive(state: &Arc<AppState>, analysis_id: &str) -> bool {
+    match state.token_de(analysis_id) {
+        Some(token) if token.is_cancelled() => {
+            info!("🚫 Analyse {analysis_id} : annulation tardive détectée à la persistance");
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Succès : `result` JSONB = texte tronqué + propositions fusionnées
 /// (ruling 5), status `done`, `finished_at` posé, job `done`. Échec
 /// d'écriture → retry standard (le traitement est rejouable : idempotent).
@@ -503,6 +505,12 @@ async fn persist_success(
     output: &ProcessorOutput,
     settings: &RuntimeSettings,
 ) {
+    // Annulation tardive (revue #2) : diverger AVANT le UPDATE done —
+    // jamais `done` après un 202 de cancel.
+    if annulation_tardive(state, analysis_id).await {
+        persist_cancelled(state, job_id, analysis_id).await;
+        return;
+    }
     let mut result = serde_json::to_value(&output.result).unwrap_or_default();
     result["text"] = json!(truncate_text(&output.text, settings.docia_text_max_bytes));
     let ecrit = sqlx::query(
@@ -517,8 +525,10 @@ async fn persist_success(
         fail_job(state, job_id, analysis_id, attempts, &format!("écriture résultat : {err}")).await;
         return;
     }
-    // État terminal atteint (done) : retrait de l'entrée temp_paths (D-③).
+    // État terminal atteint (done) : retrait de l'entrée temp_paths (D-③)
+    // et du token (une annulation perdue n'a plus de portée — revue #2).
     retirer_chemin_source(state, analysis_id).await;
+    state.retire_token(analysis_id);
     let _ = complete_job(state, job_id).await;
     info!(
         "📄 Analyse {analysis_id} : {} catégorie(s), {} champ(s) suggéré(s), {} octets de texte",
@@ -532,6 +542,11 @@ async fn persist_success(
 /// retry) — warning de la raison posé dans `result` JSONB, `finished_at`
 /// posé, job `done`.
 async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str, raison: &str) {
+    // Annulation tardive (revue #2) : diverger AVANT le UPDATE skipped.
+    if annulation_tardive(state, analysis_id).await {
+        persist_cancelled(state, job_id, analysis_id).await;
+        return;
+    }
     let result: AnalysisResult = AnalysisResult {
         warnings: vec![raison.to_string()],
         ..AnalysisResult::default()
@@ -548,8 +563,10 @@ async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str,
     {
         error!("❌ Analyse {analysis_id} : écriture 'skipped' impossible : {err}");
     } else {
-        // État terminal atteint (skipped) : retrait de l'entrée (D-③).
+        // État terminal atteint (skipped) : retrait de l'entrée (D-③) et
+        // du token (revue #2).
         retirer_chemin_source(state, analysis_id).await;
+        state.retire_token(analysis_id);
     }
     let _ = complete_job(state, job_id).await;
     info!("📄 Analyse {analysis_id} ignorée ({raison}) — état final skipped");
@@ -615,6 +632,12 @@ async fn fail_job_fatal(
     attempts: i32,
     err: &str,
 ) {
+    // Annulation tardive (revue #2) : diverger AVANT le UPDATE error —
+    // une analyse annulée en vol ne converge JAMAIS `error`.
+    if annulation_tardive(state, analysis_id).await {
+        persist_cancelled(state, job_id, analysis_id).await;
+        return;
+    }
     if let Err(db_err) =
         sqlx::query("UPDATE jobs SET state='error', attempts=$2, updated_at=NOW() WHERE id = $1")
             .bind(job_id)
@@ -626,6 +649,7 @@ async fn fail_job_fatal(
     }
     set_analysis_error(state, analysis_id, err).await;
     retirer_chemin_source(state, analysis_id).await;
+    state.retire_token(analysis_id);
     error!("❌ Job {job_id} (analyse {analysis_id}) : échec systématique (sans retry) : {err}");
 }
 
@@ -715,6 +739,11 @@ async fn set_analysis_error(state: &Arc<AppState>, analysis_id: &str, message: &
 async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attempts: i32, err: &str) {
     let new_attempts = attempts + 1;
     if new_attempts >= MAX_ATTEMPTS {
+        // Annulation tardive (revue #2) : diverger AVANT le UPDATE error.
+        if annulation_tardive(state, analysis_id).await {
+            persist_cancelled(state, job_id, analysis_id).await;
+            return;
+        }
         if let Err(db_err) =
             sqlx::query("UPDATE jobs SET state='error', attempts=$2, updated_at=NOW() WHERE id = $1")
                 .bind(job_id)
@@ -725,8 +754,10 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
             error!("❌ Job {job_id} : écriture état 'error' impossible : {db_err}");
         }
         set_analysis_error(state, analysis_id, err).await;
-        // État terminal atteint (error après épuisement) : retrait (D-③).
+        // État terminal atteint (error après épuisement) : retrait (D-③)
+        // et du token (revue #2).
         retirer_chemin_source(state, analysis_id).await;
+        state.retire_token(analysis_id);
         error!(
             "❌ Job {job_id} (analyse {analysis_id}) : échec définitif après \
              {new_attempts} tentatives : {err}"

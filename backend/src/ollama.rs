@@ -314,7 +314,8 @@ pub fn nom_present(installed: &[String], actif: &str) -> bool {
         .any(|n| n == actif || n.split(':').next() == Some(actif))
 }
 
-/// Parse la sortie LLM en [`AnalysisResult`] — parse GARDÉ : un JSON non/// conforme au schéma attendu ne casse rien (`unwrap_or_default`, résultat
+/// Parse la sortie LLM en [`AnalysisResult`] — parse GARDÉ : un JSON non
+/// conforme au schéma attendu ne casse rien (`unwrap_or_default`, résultat
 /// vide = aucune proposition) et le résultat passe systématiquement dans
 /// la garde anti-hallucination (`sanitize_result`) : codes hors liste
 /// rejetés + warnings, seuls les champs demandés survivent, dates non ISO

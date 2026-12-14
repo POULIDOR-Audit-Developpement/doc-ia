@@ -597,3 +597,63 @@ async fn reponse_illisible_reste_retryable() {
         "réponse illisible reste retryable, obtenu : {err:?}"
     );
 }
+
+/// Interruption RÉELLE en vol (revue finale #1, plan 2026-12-14) : le
+/// mock chat répond en 3 s, le token est cancelé à ~1 s par une tâche
+/// externe — le `select!` de `appel_annulable` doit rendre `Cancelled`
+/// AVANT la réponse du mock (≪ 3 s ; timeout LLM 180 s ici), et la
+/// requête est coupée en vol (abandon du future = client reqwest par
+/// appel). Exercé avec cancel=Some au claim (pas le chemin relecture
+/// fraîche du worker — celui-là est couvert par cancel_running_202).
+#[tokio::test]
+async fn annulation_en_vol_coupe_l_appel_llm() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(3))
+                .set_body_json(serde_json::json!({"message": {"content": CONTENU_LLM}})),
+        )
+        .mount(&serveur)
+        .await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+    let token = CancellationToken::new();
+    let token_ext = token.clone();
+    let cancelleur = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        token_ext.cancel();
+    });
+
+    let debut = std::time::Instant::now();
+    let err = processeur(&serveur.uri())
+        .process(
+            "a-inflight",
+            &profil(),
+            &source,
+            &settings_defaut(),
+            Some(&token),
+        )
+        .await
+        .expect_err("annulation en vol : Cancelled attendu");
+
+    assert_eq!(err, ProcessorError::Cancelled, "variant dédié (≠ Fatal)");
+    let ecoule = debut.elapsed();
+    assert!(
+        ecoule >= std::time::Duration::from_millis(900),
+        "le cancel à ~1 s doit être respecté (pas de sortie anticipée) : {ecoule:?}"
+    );
+    assert!(
+        ecoule < std::time::Duration::from_secs(3),
+        "le select! doit couper la requête AVANT la réponse mock (3 s) — \
+         sinon l'utilisateur d'un cancel `running` attend le timeout LLM : {ecoule:?}"
+    );
+    cancelleur.await.expect("tâche cancelleur");
+    // 1 requête émise puis coupée en vol : PAS de retry ni de 2ᵉ appel.
+    assert_eq!(
+        received_count(&serveur, "POST", "/api/chat").await,
+        1,
+        "l'appel coupé n'est jamais rejoué"
+    );
+    assert!(source.exists(), "la source survit à l'interruption");
+}

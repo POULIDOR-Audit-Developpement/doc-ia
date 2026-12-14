@@ -637,7 +637,8 @@ impl Processor for TokenRecorder {
 // Task 4 (plan 2026-12-01-console-admin, spec §5.3) — le worker lit le
 // snapshot runtime : `docia_worker_enabled=false` = pause RUNTIME, aucun
 // claim (le job reste `pending`, source en place) ; reprise = convergence
-// normale. L'env DOCIA_WORKER_ENABLED reste l'interrupteur maître au boot.// ---------------------------------------------------------------------------
+// normale. L'env DOCIA_WORKER_ENABLED reste l'interrupteur maître au boot.
+// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn worker_lit_le_snapshot_courant() {
