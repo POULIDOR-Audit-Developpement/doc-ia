@@ -1,5 +1,39 @@
 # Changelog - Doc IA
 
+## [0.8.0] - 14 décembre 2026
+
+### ⚡ Échecs IA abrégés + annulation utilisateur
+
+- **Échecs systématiques abrégés** (`ProcessorError::Fatal`, non-retryable) :
+  Ollama injoignable, 5xx, 4xx (modèle absent), timeout LLM sans modèle chargé
+  convergent `error` en **~3 min 30** au lieu de ~11 min 32 (1 tentative au lieu
+  de 3 × pipeline complet : extraction OCR rejouée + appel LLM 180 s ×3 + backoffs).
+  Timeout avec modèle **devenu** chargé (sonde `/api/ps`) → 1 retry conditionnel :
+  le cold start (1ʳᵉ analyse après idle) reste gagnant.
+- **Circuit breaker Ollama** (failure-driven) : ouvert sur échec IA observé
+  (`panne` ou `modele_absent` — ex. `docia_model` erroné), refermé par sonde
+  `/api/tags` throttlée 10 s. Pendant une panne : jobs `pending` intacts
+  (aucune tentative brûlée), reprise automatique au retour du service.
+  Exposé à `/api/v1/admin/engine` (`ollama_breaker_open/_reason`).
+- **Budget wall-clock par passage** : réglage runtime `docia_analysis_budget_secs`
+  (défaut 450 s, plage 60–1800) — dépassement → `budget_depasse` (borne les
+  extractions OCR interminables ; ne qualifie pas de panne IA).
+- **Annulation utilisateur** : statut `cancelled` (« Annulée » — migration 120,
+  CHECK analyses + jobs), route `POST /api/v1/analyses/{id}/cancel` (console
+  **et** M2M, composite service/admin — miroir reprocess) : pending → 200 (job
+  supprimé + purge), running → 202 (token signalé, interruption en vol de
+  l'appel LLM via CancellationToken + checkpoints + `select!`), terminal → 409.
+  Relecture fraîche du token à CHAQUE finalisation terminale : jamais `done`
+  après un 202 (limite micro-seconde documentée dans `docs/API.md`).
+- **Agrégats** : `cancelled` compté dans les terminales (hors taux d'erreur) et
+  purgé par le sweep rétention ; client Ollama `.no_proxy()` (trafic interne
+  compose jamais détouré par un proxy d'environnement).
+- **Console** : bouton « Annuler » (table + drawer, confirmation en vol),
+  badge/chip « Annulée », bandeau Moteur sur breaker ouvert.
+- Contrat M2M étendu (capabilité cancel + statuts élargis) : `m2m_share.yaml`,
+  `docs/API.md` ; 120 tests (migration 120, classification, retry conditionnel,
+  annulation en vol + tardive, breaker, route cancel, stats/engine).
+
 ## [0.7.2] - 13 décembre 2026
 
 ### 📝 Doc publique — allocation de ports Hub
