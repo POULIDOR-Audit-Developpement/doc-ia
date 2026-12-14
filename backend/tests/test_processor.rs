@@ -248,28 +248,32 @@ async fn vision_systematique_meme_sous_seuil_eleve() {
 }
 
 #[tokio::test]
-async fn stub_offline_erreur_other_source_survit() {
-    // Serveur ARRÊTÉ : uri capturée puis serveur droppé → connexion
-    // refusée déterministe (aucun port réel à deviner).
-    let uri = {
-        let serveur = MockServer::start().await;
-        serveur.uri()
-    };
+async fn stub_offline_erreur_fatal_source_survit() {
+    // Connexion refusée DÉTERMINISTE : port loopback sans service
+    // (`127.0.0.1:1`, miroir du test models de test_admin_api — un
+    // MockServer droppé répond encore brièvement 404 pendant son shutdown
+    // async, ce qui n'est PAS une connexion refusée).
+    // Task 5 (plan 2026-12-14, design §A) : l'injoignabilité est un échec
+    // SYSTÉMATIQUE → `Fatal` (1 tentative, breaker ouvert côté worker) —
+    // plus `Other`/retryable depuis le plan 2026-12-14.
     let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
 
-    let err = processeur(&uri)
+    let err = processeur("http://127.0.0.1:1")
         .process("a-offline", &profil(), &source, &settings_defaut(), None)
         .await
-        .expect_err("LLM injoignable : Other attendu");
+        .expect_err("LLM injoignable : Fatal attendu");
 
-    assert!(
-        matches!(err, ProcessorError::Other(_)),
-        "erreur réseau → Other (retryable), obtenu : {err:?}"
-    );
-    // Ruling D-③ : la source SURVIT à l'erreur (retryable) — aucun retrait
-    // par le processeur ; le retry re-copiera le même fichier. La purge de
-    // la copie interne est garantie par le Drop du TempDir (scope de la
-    // fonction, y compris sur ce chemin Err).
+    match err {
+        ProcessorError::Fatal(raison) => assert!(
+            raison.starts_with("ollama_injoignable"),
+            "raison stable attendue, obtenu : {raison}"
+        ),
+        autre => panic!("Fatal attendu, obtenu : {autre:?}"),
+    }
+    // Ruling D-③ : la source SURVIT à l'erreur — aucun retrait par le
+    // processeur ; c'est le worker qui purge à l'état terminal. La purge
+    // de la copie interne est garantie par le Drop du TempDir (scope de
+    // la fonction, y compris sur ce chemin Err).
     assert!(source.exists(), "fichier source survit à l'appel en erreur");
 }
 
@@ -358,4 +362,238 @@ async fn vision_4xx_retries_text_only() {
 /// le trait `Processor::process` porte le snapshot — hot-reload spec §5.3).
 fn settings_defaut() -> doc_ia::settings::RuntimeSettings {
     doc_ia::settings::RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new()))
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 (plan 2026-12-14) — classification des échecs systématiques,
+// retry conditionnel anti cold-start, annulation.
+// ---------------------------------------------------------------------------
+
+use tokio_util::sync::CancellationToken;
+
+/// Snapshot runtime avec timeout LLM court (tests de timeout : wiremock
+/// répond en 3 s, le client coupe à 1 s → `Delai` déterministe).
+fn settings_timeout_court() -> doc_ia::settings::RuntimeSettings {
+    let mut settings = settings_defaut();
+    settings.docia_llm_timeout_secs = 1;
+    settings
+}
+
+/// Stub `/api/ps` (sonde `list_loaded`) : modèles chargés Ollama.
+async fn monter_sonde(serveur: &MockServer, corps: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(corps))
+        .mount(serveur)
+        .await;
+}
+
+/// 5xx du modèle : échec SYSTÉMATIQUE → `Fatal` SANS aucun retry
+/// (exactement 1 appel, le design §A ne rejoue pas à l'identique).
+#[tokio::test]
+async fn ollama_5xx_converge_fatal_sans_retry() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("overloaded"))
+        .mount(&serveur)
+        .await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let err = processeur(&serveur.uri())
+        .process("a-5xx", &profil(), &source, &settings_defaut(), None)
+        .await
+        .expect_err("503 : Fatal attendu");
+
+    match err {
+        ProcessorError::Fatal(raison) => {
+            assert!(
+                raison.starts_with("ollama_5xx"),
+                "raison stable attendue, obtenu : {raison}"
+            );
+        }
+        autre => panic!("Fatal attendu, obtenu : {autre:?}"),
+    }
+    assert_eq!(
+        received_count(&serveur, "POST", "/api/chat").await,
+        1,
+        "5xx : AUCUN retry (1 tentative, design §A)"
+    );
+}
+
+/// 4xx hors chemin vision (ex. 404 `model not found`) : échec systématique
+/// → `Fatal` (le breaker « modele_absent » protégera la file côté worker).
+/// Avec pdftoppm : le fallback texte-seul existant est gardé puis Fatal.
+#[tokio::test]
+async fn ollama_404_converge_fatal() {
+    if skip_sans_pdftoppm("ollama_404_converge_fatal") {
+        return;
+    }
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("model not found"))
+        .mount(&serveur)
+        .await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let err = processeur(&serveur.uri())
+        .process("a-404", &profil(), &source, &settings_defaut(), None)
+        .await
+        .expect_err("404 : Fatal attendu");
+
+    match err {
+        ProcessorError::Fatal(raison) => assert!(
+            raison.starts_with("ollama_4xx"),
+            "raison stable attendue, obtenu : {raison}"
+        ),
+        autre => panic!("Fatal attendu, obtenu : {autre:?}"),
+    }
+}
+
+/// Timeout LLM + modèle DEVENU chargé (cold start, anti-goal du design) :
+/// le retry conditionnel est accordé UNE fois et réussit → `Ok`, 2 appels
+/// chat exactement + 1 sonde `/api/ps`.
+#[tokio::test]
+async fn timeout_avec_modele_devenu_charge_rete_once() {
+    let serveur = MockServer::start().await;
+    // 1ᵉʳ appel chat LENT (3 s > timeout 1 s → Delai) — une seule fois :
+    // épuisé, le mock tombe sur le stub 200 du retry (ordre-indépendant).
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(3))
+                .set_body_json(serde_json::json!({"message": {"content": CONTENU_LLM}})),
+        )
+        .up_to_n_times(1)
+        .mount(&serveur)
+        .await;
+    monter_stub_llm(&serveur).await;
+    monter_sonde(
+        &serveur,
+        serde_json::json!({"models": [{"name": "docia-llm:latest", "size_vram": 1}]}),
+    )
+    .await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let out = processeur(&serveur.uri())
+        .process(
+            "a-cold",
+            &profil(),
+            &source,
+            &settings_timeout_court(),
+            None,
+        )
+        .await
+        .expect("modèle chargé pendant l'appel : retry accordé, Ok attendu");
+
+    assert_eq!(out.result.classification.len(), 1, "propositions du retry");
+    assert_eq!(
+        received_count(&serveur, "POST", "/api/chat").await,
+        2,
+        "timeout + retry conditionnel : 2 appels exactement"
+    );
+    assert_eq!(
+        received_count(&serveur, "GET", "/api/ps").await,
+        1,
+        "la sonde /api/ps décide du retry"
+    );
+}
+
+/// Timeout LLM SANS modèle chargé : pas de cold start en cours — retry
+/// inutile → `Fatal timeout_llm_sans_modele`, 1 seul appel chat.
+#[tokio::test]
+async fn timeout_sans_modele_charge_converge_fatal() {
+    let serveur = MockServer::start().await;
+    // Chat LENT (3 s > timeout 1 s → Delai) — le mock 200 du stub est
+    // volontairement ABSENT : un retry non accordé ne doit rien frapper.
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(3))
+                .set_body_json(serde_json::json!({"message": {"content": CONTENU_LLM}})),
+        )
+        .up_to_n_times(1)
+        .mount(&serveur)
+        .await;
+    monter_sonde(&serveur, serde_json::json!({"models": []})).await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let err = processeur(&serveur.uri())
+        .process(
+            "a-dead",
+            &profil(),
+            &source,
+            &settings_timeout_court(),
+            None,
+        )
+        .await
+        .expect_err("timeout sans modèle : Fatal attendu");
+
+    match err {
+        ProcessorError::Fatal(raison) => assert!(
+            raison.starts_with("timeout_llm_sans_modele"),
+            "raison stable attendue, obtenu : {raison}"
+        ),
+        autre => panic!("Fatal attendu, obtenu : {autre:?}"),
+    }
+    assert_eq!(
+        received_count(&serveur, "POST", "/api/chat").await,
+        1,
+        "modèle absent : PAS de retry (1 tentative)"
+    );
+}
+
+/// Token DÉJÀ annulé avant l'appel : sortie `Cancelled` au 1ᵉʳ checkpoint,
+/// AUCUN appel LLM (l'annulation est gratuite).
+#[tokio::test]
+async fn annulation_avant_appel_llm_sans_hit() {
+    let serveur = MockServer::start().await;
+    monter_stub_llm(&serveur).await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+    let token = CancellationToken::new();
+    token.cancel();
+
+    let err = processeur(&serveur.uri())
+        .process(
+            "a-annule",
+            &profil(),
+            &source,
+            &settings_defaut(),
+            Some(&token),
+        )
+        .await
+        .expect_err("token annulé : Cancelled attendu");
+
+    assert_eq!(err, ProcessorError::Cancelled, "variant dédié (≠ Fatal)");
+    assert_eq!(
+        received_count(&serveur, "POST", "/api/chat").await,
+        0,
+        "annulé avant l'appel : le LLM n'est JAMAIS consulté"
+    );
+}
+
+/// Réponse 2xx ILLISIBLE (JSON invalide) : incident potentiellement
+/// transitoire → reste `Other` (retryable) — régression guard.
+#[tokio::test]
+async fn reponse_illisible_reste_retryable() {
+    let serveur = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("pas du JSON"))
+        .mount(&serveur)
+        .await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+
+    let err = processeur(&serveur.uri())
+        .process("a-bidon", &profil(), &source, &settings_defaut(), None)
+        .await
+        .expect_err("réponse illisible : Other attendu");
+
+    assert!(
+        matches!(err, ProcessorError::Other(_)),
+        "réponse illisible reste retryable, obtenu : {err:?}"
+    );
 }

@@ -35,12 +35,61 @@ use base64::Engine as _;
 
 use crate::config::Config;
 use crate::extraction::{first_page_image, run_extraction, ExtractionOutcome};
-use crate::ollama::{parse_llm_json, LlmOptions, OllamaClient, OllamaError};
+use crate::ollama::{
+    modele_present, parse_llm_json, LlmOptions, OllamaClient, OllamaError,
+};
 use crate::prompt::build_prompt;
 use crate::settings::RuntimeSettings;
 use crate::types::{AnalysisResult, Profile};
-use crate::worker::{Processor, ProcessorError, ProcessorOutput};
+use crate::worker::{
+    Processor, ProcessorError, ProcessorOutput, FATAL_OLLAMA_4XX, FATAL_OLLAMA_5XX,
+    FATAL_OLLAMA_INJOIGNABLE, FATAL_TIMEOUT_SANS_MODELE,
+};
 use tokio_util::sync::CancellationToken;
+
+/// Issue d'UN appel LLM annulable : le flux de classification (Task 5,
+/// plan 2026-12-14) distingue l'annulation (→ `Cancelled`) de l'erreur
+/// Ollama brute (→ classification `Fatal`/`Other`).
+enum FluxLlm {
+    Annule,
+    Erreur(OllamaError),
+}
+
+/// Classification d'une erreur Ollama (Task 5, design §A) :
+/// - `Reseau` / 5xx / 4xx hors vision / `Delai` = échecs SYSTÉMATIQUES
+///   → `Fatal` (préfixes stables, raison_breaker côté worker ouvre le
+///   breaker) : retenter à l'identique ne sert à rien ;
+/// - `Reponse` (2xx illisible) = incident potentiellement transitoire
+///   → reste `Other` (retryable, comportement historique).
+fn fatal_depuis_ollama(err: OllamaError) -> ProcessorError {
+    match err {
+        OllamaError::Reseau(detail) => ProcessorError::Fatal(format!(
+            "{FATAL_OLLAMA_INJOIGNABLE} : {detail}"
+        )),
+        OllamaError::Statut(code, corps) if code >= 500 => ProcessorError::Fatal(
+            format!("{FATAL_OLLAMA_5XX} : HTTP {code} — {}", corps.trim()),
+        ),
+        OllamaError::Statut(code, corps) => ProcessorError::Fatal(format!(
+            "{FATAL_OLLAMA_4XX} : HTTP {code} — {}",
+            corps.trim()
+        )),
+        OllamaError::Delai => ProcessorError::Fatal(format!(
+            "{FATAL_TIMEOUT_SANS_MODELE} : timeout LLM"
+        )),
+        OllamaError::Reponse(detail) => ProcessorError::Other(format!(
+            "appel LLM impossible : réponse illisible ({detail})"
+        )),
+    }
+}
+
+/// Checkpoint coopératif (Task 3/5) : token déjà signalé → `Cancelled`
+/// immédiat, sans consommer la suite du pipeline.
+fn verifier_annulation(cancel: Option<&CancellationToken>) -> Result<(), ProcessorError> {
+    match cancel {
+        Some(token) if token.is_cancelled() => Err(ProcessorError::Cancelled),
+        _ => Ok(()),
+    }
+}
 
 /// Processeur texte v0.1 (extraction poppler/tesseract + LLM Ollama JSON).
 /// Ne porte PLUS de config figée (Task 4, plan 2026-12-01-console-admin) :
@@ -79,9 +128,6 @@ impl Processor for TextV1 {
         settings: &RuntimeSettings,
         cancel: Option<&CancellationToken>,
     ) -> Result<ProcessorOutput, ProcessorError> {
-        // Plomberie T3 : les checkpoints d'annulation vivent en Task 5 —
-        // conservé ici pour l'épinglage de signature, aucune logique encore.
-        let _ = cancel;
         // 1. Copie dans un TempDir dédié (purge automatique en fin de
         //    scope, y compris en erreur — spec §6.2 : le fichier source
         //    n'est jamais persisté).
@@ -93,6 +139,9 @@ impl Processor for TextV1 {
             .map_err(|err| {
                 ProcessorError::Other(format!("copie du fichier source impossible : {err}"))
             })?;
+        // Checkpoint 1 (Task 5) : annulé pendant la file → sortie gratuite,
+        // AUCUNE extraction ni appel LLM consommé.
+        verifier_annulation(cancel)?;
         // Ruling D-③ : l'original n'est PAS touché — la source survit aux
         // attempts intermédiaires (le retry re-copiera le même fichier).
 
@@ -109,6 +158,9 @@ impl Processor for TextV1 {
             }
             Ok(ExtractionOutcome::Text(texte)) => texte,
         };
+        // Checkpoint 2 (Task 5) : l'extraction (OCR page par page, jusqu'à
+        // 30 s/page) vient de finir — ne pas rasteriser/appeler pour rien.
+        verifier_annulation(cancel)?;
 
         // 3. Vision systématique (v0.4, design 2026-11-30-docia-branchement-
         //    ged §4.2) : 1ʳᵉ page rasterisée pour TOUT format analysable
@@ -135,8 +187,12 @@ impl Processor for TextV1 {
         // 5. Structuration LLM (JSON forcé + garde anti-hallucination).
         //    Image jointe en base64 sur le message user (chat_json_v) ;
         //    refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS
-        //    texte seul (miroir ged-am `vision_chat`) ; 5xx/timeout → pas
-        //    de retry (Other, retryable côté worker).
+        //    texte seul (miroir ged-am `vision_chat`). Task 5 (plan
+        //    2026-12-14) : annulation en vol (`select!` — l'abandon du
+        //    future coupe la requête reqwest), classification des échecs
+        //    systématiques (`fatal_depuis_ollama`) et retry conditionnel
+        //    anti cold-start sur timeout (sonde `/api/ps` : modèle devenu
+        //    chargé → 1 retry ; sinon Fatal, design §A).
         let (systeme, utilisateur) = build_prompt(profile, &texte, settings);
         let images_b64: Vec<String> = image
             .as_ref()
@@ -148,36 +204,96 @@ impl Processor for TextV1 {
             timeout_secs: settings.docia_llm_timeout_secs,
             temperature: settings.docia_temperature,
         };
-        let valeur = match self
-            .ollama
-            .chat_json_v(&systeme, &utilisateur, &images_b64, &options)
+        // Checkpoint 3 : annulé entre extraction et LLM → sortie gratuite.
+        verifier_annulation(cancel)?;
+        let valeur = match appel_annulable(
+            &self.ollama,&systeme, &utilisateur, &images_b64, &options, cancel)
             .await
         {
             Ok(valeur) => valeur,
-            Err(OllamaError::Statut(code, _))
+            Err(FluxLlm::Annule) => return Err(ProcessorError::Cancelled),
+            Err(FluxLlm::Erreur(OllamaError::Statut(code, _)))
                 if (400..500).contains(&code) && image.is_some() =>
             {
                 tracing::warn!(
                     "vision refusée par le modèle (HTTP {code}) — retry texte seul"
                 );
+                verifier_annulation(cancel)?;
                 self.ollama
                     .chat_json(&systeme, &utilisateur)
                     .await
-                    .map_err(|err| {
-                        ProcessorError::Other(format!("appel LLM impossible : {err}"))
-                    })?
+                    .map_err(fatal_depuis_ollama)?
             }
-            Err(err) => {
-                return Err(ProcessorError::Other(format!(
-                    "appel LLM impossible : {err}"
-                )));
+            Err(FluxLlm::Erreur(OllamaError::Delai)) => {
+                // Timeout : cold start OU service muet ? La sonde courte
+                // tranche — un retry n'est accordé que s'il peut réussir.
+                match self.ollama.list_loaded().await {
+                    Ok(loaded) if modele_present(&loaded, &options.model) => {
+                        tracing::warn!(
+                            "timeout LLM mais modèle désormais chargé — retry accordé (1 fois)"
+                        );
+                        verifier_annulation(cancel)?;
+                        match appel_annulable(
+                            &self.ollama,
+                            &systeme,
+                            &utilisateur,
+                            &images_b64,
+                            &options,
+                            cancel,
+                        )
+                        .await
+                        {
+                            Ok(valeur) => valeur,
+                            Err(FluxLlm::Annule) => return Err(ProcessorError::Cancelled),
+                            Err(FluxLlm::Erreur(second)) => {
+                                return Err(fatal_depuis_ollama(second));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        return Err(ProcessorError::Fatal(format!(
+                            "{FATAL_TIMEOUT_SANS_MODELE} : timeout LLM et modèle non \
+                             chargé — échec systématique probable"
+                        )));
+                    }
+                    Err(sonde) => {
+                        return Err(ProcessorError::Fatal(format!(
+                            "{FATAL_OLLAMA_INJOIGNABLE} : timeout LLM puis sonde KO \
+                             ({sonde})"
+                        )));
+                    }
+                }
             }
+            Err(FluxLlm::Erreur(err)) => return Err(fatal_depuis_ollama(err)),
         };
         let result = parse_llm_json(valeur, profile);
         Ok(ProcessorOutput {
             result,
             text: texte,
         })
+    }
+}
+
+/// UN appel `chat_json_v` interrompable (Task 5, plan 2026-12-14) : le
+/// token gagne la course (`select!`, `biased` — l'annulation est prioritaire)
+/// → [`FluxLlm::Annule`] ; l'abandon du future coupe la requête reqwest
+/// (client reconstruit par appel — ruling 4).
+async fn appel_annulable(
+    client: &OllamaClient,
+    systeme: &str,
+    utilisateur: &str,
+    images: &[String],
+    options: &LlmOptions,
+    cancel: Option<&CancellationToken>,
+) -> Result<serde_json::Value, FluxLlm> {
+    let appel = client.chat_json_v(systeme, utilisateur, images, options);
+    match cancel {
+        Some(token) => tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(FluxLlm::Annule),
+            res = appel => res.map_err(FluxLlm::Erreur),
+        },
+        None => appel.await.map_err(FluxLlm::Erreur),
     }
 }
 
