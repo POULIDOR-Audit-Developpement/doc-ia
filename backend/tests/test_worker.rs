@@ -50,6 +50,12 @@ enum StubMode {
     Succes,
     Echec,
     Panique,
+    /// Task 4 (plan 2026-12-14) : incident NON transitoire → Fatal.
+    Fatal(String),
+    /// Task 4 : annulation utilisateur → Cancelled.
+    Annule,
+    /// Task 4 : passe interminable (budget wall-clock).
+    Lent(u64),
 }
 
 struct StubProcessor {
@@ -66,7 +72,7 @@ impl Processor for StubProcessor {
         _settings: &doc_ia::settings::RuntimeSettings,
         _cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ProcessorOutput, ProcessorError> {
-        match self.mode {
+        match &self.mode {
             StubMode::Succes => Ok(ProcessorOutput {
                 result: AnalysisResult {
                     classification: vec![Suggestion {
@@ -89,6 +95,15 @@ impl Processor for StubProcessor {
                 "ollama injoignable (stub)".into(),
             )),
             StubMode::Panique => panic!("boom processeur (stub)"),
+            StubMode::Fatal(raison) => Err(ProcessorError::Fatal(raison.clone())),
+            StubMode::Annule => Err(ProcessorError::Cancelled),
+            StubMode::Lent(secs) => {
+                tokio::time::sleep(std::time::Duration::from_secs(*secs)).await;
+                Ok(ProcessorOutput {
+                    result: AnalysisResult::default(),
+                    text: String::new(),
+                })
+            }
         }
     }
 }
@@ -611,8 +626,7 @@ impl Processor for TokenRecorder {
 // Task 4 (plan 2026-12-01-console-admin, spec §5.3) — le worker lit le
 // snapshot runtime : `docia_worker_enabled=false` = pause RUNTIME, aucun
 // claim (le job reste `pending`, source en place) ; reprise = convergence
-// normale. L'env DOCIA_WORKER_ENABLED reste l'interrupteur maître au boot.
-// ---------------------------------------------------------------------------
+// normale. L'env DOCIA_WORKER_ENABLED reste l'interrupteur maître au boot.// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn worker_lit_le_snapshot_courant() {
@@ -642,5 +656,135 @@ async fn worker_lit_le_snapshot_courant() {
     assert_eq!(state, "done", "reprise : convergence normale");
 
     bench.pool.close().await;
+    teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 (plan 2026-12-14) — Fatal (non-retryable), Cancelled, budget.
+// ---------------------------------------------------------------------------
+
+/// Échec systématique (classe Fatal) : PAS de re-queue — job `error`
+/// attempts=1, analyse `error` + message, source purgée, breaker OUVERT
+/// (« panne »). L'inverse du cas transitoire (`Other` → retry ×3).
+#[tokio::test]
+async fn fatal_converge_error_immediatement_sans_retry() {
+    let Some(bench) = bench().await else { return };
+    insert_analysis(&bench.pool, "a-fatal").await;
+    insert_job(&bench.pool, "j-fatal", "a-fatal").await;
+    backdate_job(&bench.pool, "j-fatal").await;
+    register_source(&bench.state, "a-fatal");
+
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Fatal("ollama_injoignable : connexion refusée (stub)".into()),
+        }),
+    )
+    .await;
+    assert!(traite, "le job est claimé puis abandonné");
+
+    let (state, attempts, _) = job_row(&bench.pool, "j-fatal").await;
+    assert_eq!(state, "error", "Fatal = PAS de re-queue (vs Other → pending)");
+    assert_eq!(attempts, 1, "une seule tentative brûlée");
+    let (status, _, error, finished_at) = analysis_row(&bench.pool, "a-fatal").await;
+    assert_eq!(status, "error");
+    let raison = error.unwrap_or_default();
+    assert!(
+        raison.starts_with("ollama_injoignable"),
+        "raison stable posée en base : {raison}"
+    );
+    assert!(finished_at.is_some(), "état final horodaté");
+    assert!(
+        !entree_presente(&bench.state, "a-fatal"),
+        "état terminal : entrée temp_paths retirée + fichier supprimé"
+    );
+    assert!(
+        bench.state.ollama_breaker.est_ouvert(),
+        "Fatal réseau → breaker ouvert"
+    );
+    assert_eq!(bench.state.ollama_breaker.raison(), Some("panne"));
+    teardown_db(&bench.db_name).await;
+}
+
+/// Annulation (route cancel → token) : convergence `cancelled`, PAS une
+/// erreur ni un retry — job `cancelled`, source purgée, token retiré.
+#[tokio::test]
+async fn annule_converge_cancelled_avec_purge() {
+    let Some(bench) = bench().await else { return };
+    insert_analysis(&bench.pool, "a-cancel").await;
+    insert_job(&bench.pool, "j-cancel", "a-cancel").await;
+    backdate_job(&bench.pool, "j-cancel").await;
+    register_source(&bench.state, "a-cancel");
+    let _token = bench.state.cree_token("a-cancel");
+
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Annule,
+        }),
+    )
+    .await;
+    assert!(traite);
+
+    let (state, _, _) = job_row(&bench.pool, "j-cancel").await;
+    assert_eq!(state, "cancelled", "job annulé ≠ error");
+    let (status, _, error, finished_at) = analysis_row(&bench.pool, "a-cancel").await;
+    assert_eq!(status, "cancelled");
+    assert!(error.is_none(), "une annulation n'est pas une erreur");
+    assert!(finished_at.is_some(), "état final horodaté");
+    assert!(
+        !entree_presente(&bench.state, "a-cancel"),
+        "état terminal : source purgée"
+    );
+    assert!(
+        bench.state.token_de("a-cancel").is_none(),
+        "token retiré du registre en finalisation"
+    );
+    assert!(
+        !bench.state.ollama_breaker.est_ouvert(),
+        "une annulation n'ouvre PAS le breaker"
+    );
+    teardown_db(&bench.db_name).await;
+}
+
+/// Budget wall-clock (Task 2 réglage + Task 4 wrapper) : un passage qui
+/// dépasse `docia_analysis_budget_secs` → Fatal `budget_depasse` — et le
+/// breaker reste FERMÉ (une extraction trop lente n'est pas une panne IA).
+/// Horloge pausee : le timeout de 1 s avance automatiquement, le stub
+/// dort 10 000 s.
+#[tokio::test(start_paused = true)]
+async fn budget_depasse_converge_error_sans_breaker() {
+    let Some(bench) = bench().await else { return };
+    insert_analysis(&bench.pool, "a-budget").await;
+    insert_job(&bench.pool, "j-budget", "a-budget").await;
+    // Pas de backdate nécessaire (claimable immédiatement) — mais sous
+    // horloge pausee, NOW() SQL est réel : backdate reste inoffensif.
+    backdate_job(&bench.pool, "j-budget").await;
+    register_source(&bench.state, "a-budget");
+    let mut snapshot = bench.state.settings_snapshot();
+    snapshot.docia_analysis_budget_secs = 1;
+    bench.state.store_settings(snapshot);
+
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Lent(10_000),
+        }),
+    )
+    .await;
+    assert!(traite, "le job est claimé, le budget coupe le passage");
+
+    let (state, _, _) = job_row(&bench.pool, "j-budget").await;
+    assert_eq!(state, "error");
+    let (status, _, error, _) = analysis_row(&bench.pool, "a-budget").await;
+    assert_eq!(status, "error");
+    assert!(
+        error.unwrap_or_default().starts_with("budget_depasse"),
+        "raison stable budget : message explicite avec le réglage en cause"
+    );
+    assert!(
+        !bench.state.ollama_breaker.est_ouvert(),
+        "budget dépassé ≠ panne IA : breaker fermé"
+    );
     teardown_db(&bench.db_name).await;
 }

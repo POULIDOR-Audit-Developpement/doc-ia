@@ -14,14 +14,22 @@
 //!    et le chemin source est LU dans [`AppState::temp_paths`] (clone —
 //!    ruling D-③ du fix round 1 : l'entrée n'est retirée qu'à l'état
 //!    terminal, où le fichier source est AUSSI supprimé — ruling E-①) ;
-//! 3. traitement ([`run_once`]) : le [`Processor`] reçoit le chemin,
-//!    retourne texte + propositions ([`ProcessorOutput`]) persistés
-//!    TOUS LES DEUX dans le JSONB `analyses.result` (ruling 5), ou
-//!    [`ProcessorError::Skipped`] (format non analysable → status
-//!    `skipped`, état final normal) ; `Other`/panic → retry 3 tentatives
-//!    backoff `attempts × 10 s` puis `error` définitif ;
-//! 4. sleep 2 s, sweep rétention quotidien (analyses `done/error/skipped`
-//!    au-delà de `DOCIA_RESULT_RETENTION_DAYS` → DELETE, jobs liés d'abord).
+//! 3. traitement ([`run_once`]) : le [`Processor`] reçoit le chemin, le
+//!    token d'annulation du registre (Task 3, plan 2026-12-14) et le
+//!    SNAPSHOT runtime, retourne texte + propositions
+//!    ([`ProcessorOutput`]) persistés TOUS LES DEUX dans le JSONB
+//!    `analyses.result` (ruling 5), ou [`ProcessorError::Skipped`]
+//!    (format non analysable → status `skipped`, état final normal) ;
+//!    plan 2026-12-14 : [`ProcessorError::Fatal`] (échec systématique :
+//!    Ollama down, 5xx, modèle absent, timeout sans modèle chargé) →
+//!    `error` immédiat SANS retry + breaker ouvert ; [`ProcessorError::
+//!    Cancelled`] → `cancelled` (token retiré) ; `Other`/panic → retry 3
+//!    tentatives backoff `attempts × 10 s` puis `error` définitif. Le
+//!    passage complet est enveloppé d'un BUDGET wall-clock
+//!    (`docia_analysis_budget_secs`, défaut 450 s → `Fatal budget_depasse`) ;
+//! 4. sleep 2 s, sweep rétention quotidien (analyses
+//!    `done/error/skipped/cancelled` au-delà de
+//!    `DOCIA_RESULT_RETENTION_DAYS` → DELETE, jobs liés d'abord).
 //!
 //! La boucle est panic-free par construction : chaque tick est isolé par
 //! [`isolated`] (`catch_unwind`, pattern ged-am) ET la panic du processeur
@@ -74,20 +82,41 @@ pub struct ProcessorOutput {
 }
 
 /// Échec d'un processeur : `Skipped` = format non analysable (état final
-/// normal `skipped`), `Other` = incident traité comme une erreur retryable.
+/// normal `skipped`), `Fatal` = incident NON transitoire (échec
+/// systématique : Ollama injoignable, 5xx, modèle absent, timeout sans
+/// modèle chargé, budget dépassé → état final `error` immédiat, AUCUN
+/// retry), `Cancelled` = annulation utilisateur → état final `cancelled`,
+/// `Other` = incident potentiellement transitoire (retry ×3 puis `error`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessorError {
     /// Raison stable posée en base, ex. `format_non_supporte`.
     Skipped(String),
-    /// Incident (LLM injoignable, extraction impossible…) → retry puis
-    /// `error`.
+    /// Raison stable préfixée (consts `FATAL_*`) + diagnostic — plan
+    /// 2026-12-14, design §A : 1 tentative au lieu de 3 sur les échecs
+    /// systématiques.
+    Fatal(String),
+    /// Annulation utilisateur (route cancel → token) : convergence
+    /// `cancelled`, ni erreur ni retry.
+    Cancelled,
+    /// Incident (extraction impossible, réponse LLM illisible…) → retry
+    /// puis `error` (comportement historique, inchangé).
     Other(String),
 }
+
+/// Préfixes stables des raisons `Fatal` (posés en base, matchés par le
+/// breaker — [`crate::state::OllamaBreaker`] et `raison_breaker`).
+pub const FATAL_OLLAMA_INJOIGNABLE: &str = "ollama_injoignable";
+pub const FATAL_OLLAMA_5XX: &str = "ollama_5xx";
+pub const FATAL_OLLAMA_4XX: &str = "ollama_4xx";
+pub const FATAL_TIMEOUT_SANS_MODELE: &str = "timeout_llm_sans_modele";
+pub const FATAL_BUDGET: &str = "budget_depasse";
 
 impl fmt::Display for ProcessorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProcessorError::Skipped(raison) => write!(f, "format non analysable : {raison}"),
+            ProcessorError::Fatal(raison) => write!(f, "{raison}"),
+            ProcessorError::Cancelled => write!(f, "analyse annulée par l'utilisateur"),
             ProcessorError::Other(raison) => write!(f, "{raison}"),
         }
     }
@@ -349,31 +378,56 @@ async fn process_job(
     //    snapshot runtime est passé tel quel (hot-reload, spec §5.3) ; le
     //    token d'annulation du registre, s'il existe (Task 3, plan
     //    2026-12-14), est transmis au processeur (checkpoints + select!).
+    //    BUDGET (plan 2026-12-14, design §C) : le passage complet est
+    //    enveloppé d'un timeout wall-clock — extraction OCR interminable
+    //    comme appel LLM suspendu convergent `Fatal budget_depasse`.
     let cancel = state.token_de(analysis_id);
-    let outcome = AssertUnwindSafe(processor.process(
-        analysis_id,
-        &profile,
-        &temp_path,
-        settings,
-        cancel.as_deref(),
-    ))
-    .catch_unwind()
+    let budget = Duration::from_secs(settings.docia_analysis_budget_secs);
+    let outcome = tokio::time::timeout(
+        budget,
+        AssertUnwindSafe(processor.process(
+            analysis_id,
+            &profile,
+            &temp_path,
+            settings,
+            cancel.as_deref(),
+        ))
+        .catch_unwind(),
+    )
     .await;
     let resultat = match outcome {
-        Ok(resultat) => resultat,
-        Err(payload) => Err(ProcessorError::Other(format!(
+        Err(_elapsed) => Err(ProcessorError::Fatal(format!(
+            "{FATAL_BUDGET} : budget d'analyse dépassé ({} s — réglage \
+             docia_analysis_budget_secs)",
+            budget.as_secs()
+        ))),
+        Ok(Ok(resultat)) => resultat,
+        Ok(Err(payload)) => Err(ProcessorError::Other(format!(
             "panic du processeur : {}",
             panic_message(&payload)
         ))),
     };
 
-    // 5. Persistance selon l'issue du processeur (ruling 5).
+    // 5. Persistance selon l'issue du processeur (ruling 5 + plan
+    //    2026-12-14) : Fatal → erreur finale immédiate (et breaker ouvert
+    //    si la classe est IA), Cancelled → état `cancelled` (token retiré),
+    //    Other → retry historique.
     match resultat {
         Ok(output) => {
             persist_success(state, job_id, analysis_id, attempts, &output, settings).await
         }
         Err(ProcessorError::Skipped(raison)) => {
             persist_skipped(state, job_id, analysis_id, &raison).await;
+        }
+        Err(ProcessorError::Fatal(err)) => {
+            if let Some(raison) = raison_breaker(&err) {
+                state.ollama_breaker.ouvrir(raison);
+                warn!("🔌 Breaker Ollama ouvert ({raison}) : analyse {analysis_id}");
+            }
+            fail_job_fatal(state, job_id, analysis_id, attempts, &err).await;
+        }
+        Err(ProcessorError::Cancelled) => {
+            persist_cancelled(state, job_id, analysis_id).await;
         }
         Err(ProcessorError::Other(err)) => fail_job(state, job_id, analysis_id, attempts, &err).await,
     }
@@ -442,15 +496,16 @@ async fn persist_skipped(state: &Arc<AppState>, job_id: &str, analysis_id: &str,
     info!("📄 Analyse {analysis_id} ignorée ({raison}) — état final skipped");
 }
 
-/// Retrait de l'entrée `temp_paths` (ruling D-③) : appelé UNIQUEMENT quand
-/// l'analyse atteint un état terminal (done / skipped / error après
-/// épuisement des retries) — le fichier source ne servira plus. Le claim,
-/// lui, CLONE l'entrée : les attempts intermédiaires la conservent.
-/// Ruling E-① : le fichier lui-même est SUPPRIMÉ EN PLUS (`remove_file`
-/// best-effort — erreur loggée, non fatale : l'entrée carte est déjà
-/// retirée, un échec de purge ne doit pas casser la fin du traitement ;
-/// absent = déjà parti, rien à logguer).
-async fn retirer_chemin_source(state: &Arc<AppState>, analysis_id: &str) {
+/// Retrait de l'entrée `temp_paths` (ruling D-③) : appelé quand l'analyse
+/// atteint un état terminal (done / skipped / error après épuisement ou
+/// `Fatal` / `cancelled`) — le fichier source ne servira plus. `pub` :
+/// aussi appelé par la route cancel sur le chemin `pending` (Task 7, plan
+/// 2026-12-14). Le claim, lui, CLONE l'entrée : les attempts
+/// intermédiaires la conservent. Ruling E-① : le fichier lui-même est
+/// SUPPRIMÉ EN PLUS (`remove_file` best-effort — erreur loggée, non
+/// fatale : l'entrée carte est déjà retirée, un échec de purge ne doit pas
+/// casser la fin du traitement ; absent = déjà parti, rien à logguer).
+pub async fn retirer_chemin_source(state: &Arc<AppState>, analysis_id: &str) {
     let path = state
         .temp_paths
         .lock()
@@ -488,6 +543,83 @@ async fn abandon_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, rai
     }
     set_analysis_error(state, analysis_id, raison).await;
     error!("❌ Job {job_id} (analyse {analysis_id}) : abandon définitif — {raison}");
+}
+
+/// Échec SYSTÉMATIQUE (Task 4, plan 2026-12-14 — `ProcessorError::Fatal`) :
+/// PAS de re-queue (retenter à l'identique ne sert à rien — design §A) :
+/// job `error` attempts+1 (honnêteté de l'onglet File), analyse `error`
+/// + raison, `finished_at` posé, source purgée (état terminal).
+async fn fail_job_fatal(
+    state: &Arc<AppState>,
+    job_id: &str,
+    analysis_id: &str,
+    attempts: i32,
+    err: &str,
+) {
+    if let Err(db_err) =
+        sqlx::query("UPDATE jobs SET state='error', attempts=$2, updated_at=NOW() WHERE id = $1")
+            .bind(job_id)
+            .bind(attempts + 1)
+            .execute(state.pool())
+            .await
+    {
+        error!("❌ Job {job_id} : écriture état 'error' (fatal) impossible : {db_err}");
+    }
+    set_analysis_error(state, analysis_id, err).await;
+    retirer_chemin_source(state, analysis_id).await;
+    error!("❌ Job {job_id} (analyse {analysis_id}) : échec systématique (sans retry) : {err}");
+}
+
+/// Annulation utilisateur (Task 4, plan 2026-12-14 —
+/// `ProcessorError::Cancelled`) : analyse `cancelled` + `finished_at`
+/// (result/warnings intacts — une annulation n'est ni une erreur ni un
+/// format non analysable), job `cancelled`, source purgée (état terminal
+/// cohérent : pas de reprocess d'une annulée), token retiré du registre.
+/// Jamais de panic : DB injoignable loggée.
+async fn persist_cancelled(state: &Arc<AppState>, job_id: &str, analysis_id: &str) {
+    if let Err(err) = sqlx::query(
+        "UPDATE analyses SET status='cancelled', finished_at=NOW(), updated_at=NOW() \
+         WHERE id = $1",
+    )
+    .bind(analysis_id)
+    .execute(state.pool())
+    .await
+    {
+        error!("❌ Analyse {analysis_id} : écriture état 'cancelled' impossible : {err}");
+    } else {
+        retirer_chemin_source(state, analysis_id).await;
+    }
+    if let Err(err) =
+        sqlx::query("UPDATE jobs SET state='cancelled', updated_at=NOW() WHERE id = $1")
+            .bind(job_id)
+            .execute(state.pool())
+            .await
+    {
+        error!("❌ Job {job_id} : écriture état 'cancelled' impossible : {err}");
+    }
+    state.retire_token(analysis_id);
+    info!("🚫 Analyse {analysis_id} annulée par l'utilisateur — état final cancelled");
+}
+
+/// Classe d'un échec `Fatal` → ouverture du breaker (Task 4, plan
+/// 2026-12-14) : tout prefix IA (`ollama_*`, `timeout_llm_*`) ouvre
+/// (« panne », ou « modele_absent » pour le 4xx — ex. `docia_model`
+/// erroné) ; `budget_depasse` n'ouvre RIEN (une extraction trop lente ou
+/// un document géant n'est pas une panne Ollama) ; prefix inconnu → None
+/// (prudence : on n'ouvre pas sur ce qu'on ne reconnaît pas).
+fn raison_breaker(err: &str) -> Option<&'static str> {
+    if err.starts_with(FATAL_BUDGET) {
+        None
+    } else if err.starts_with(FATAL_OLLAMA_4XX) {
+        Some("modele_absent")
+    } else if err.starts_with(FATAL_OLLAMA_INJOIGNABLE)
+        || err.starts_with(FATAL_OLLAMA_5XX)
+        || err.starts_with(FATAL_TIMEOUT_SANS_MODELE)
+    {
+        Some("panne")
+    } else {
+        None
+    }
 }
 
 /// Job terminé avec succès (`state='done'`).

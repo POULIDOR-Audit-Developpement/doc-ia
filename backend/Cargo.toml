@@ -80,6 +80,10 @@ jsonwebtoken = "9"
 # NB : tempfile est passé en [dependencies] (tempdir RUNTIME de
 # l'extraction OCR, Task 4) — il reste disponible aux tests via le deps
 # normal.
+# Horloge pausee des tests worker (budget wall-clock, plan 2026-12-14) :
+# `#[tokio::test(start_paused = true)]` — fusion features avec la dep
+# principale (tokio 1).
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = "thin"
