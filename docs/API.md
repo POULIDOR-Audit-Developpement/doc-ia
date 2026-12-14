@@ -182,6 +182,13 @@ ni `error` (le taux d'erreur ne se dégrade pas), ni `skipped` (format). La
 source est purgée comme pour tout état terminal : pas de reprocess d'une
 annulée. Les analyses annulées suivent la rétention standard.
 
+**Limite résiduelle assumée** : sur un cancel `running` qui arrive dans la
+fenêtre de quelques micro-secondes séparant la dernière relecture du token
+de l'écriture finale du résultat, l'analyse peut converger `done` malgré le
+202 (l'annulation arrive « trop tard » : le traitement était déjà fini).
+Le message console « Annulation demandée » reste honnête — l'utilisateur
+obtient un résultat au lieu d'une annulation.
+
 ## GET /api/v1/admin/analyses (console)
 
 Liste console **enrichie et paginée** (v0.5) — route INTERNE (hors contrat
