@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::extraction::truncate_text;
@@ -102,12 +103,16 @@ pub trait Processor: Send + Sync {
     /// du worker, Task 4 plan 2026-12-01-console-admin) — aucun réglage
     /// figé au boot ici : modèle, température, timeout, seuils OCR/vision
     /// et prompt sont lus à CHAQUE traitement (hot-reload, spec §5.3).
+    /// `cancel` = token d'annulation (Task 3, plan 2026-12-14) : `None` en
+    /// l'absence de demande — le processeur le teste aux checkpoints et
+    /// interrompt l'appel LLM en vol (`select!`).
     async fn process(
         &self,
         analysis_id: &str,
         profile: &Profile,
         temp_path: &Path,
         settings: &RuntimeSettings,
+        cancel: Option<&CancellationToken>,
     ) -> Result<ProcessorOutput, ProcessorError>;
 }
 
@@ -341,10 +346,19 @@ async fn process_job(
     };
 
     // 4. Processeur — panic convertie en Other (jamais de traversée). Le
-    //    snapshot runtime est passé tel quel (hot-reload, spec §5.3).
-    let outcome = AssertUnwindSafe(processor.process(analysis_id, &profile, &temp_path, settings))
-        .catch_unwind()
-        .await;
+    //    snapshot runtime est passé tel quel (hot-reload, spec §5.3) ; le
+    //    token d'annulation du registre, s'il existe (Task 3, plan
+    //    2026-12-14), est transmis au processeur (checkpoints + select!).
+    let cancel = state.token_de(analysis_id);
+    let outcome = AssertUnwindSafe(processor.process(
+        analysis_id,
+        &profile,
+        &temp_path,
+        settings,
+        cancel.as_deref(),
+    ))
+    .catch_unwind()
+    .await;
     let resultat = match outcome {
         Ok(resultat) => resultat,
         Err(payload) => Err(ProcessorError::Other(format!(

@@ -800,8 +800,9 @@ async fn settings_get_shape_sources() {
     assert_eq!(body["defaults"]["docia_temperature"], 0.1);
     // Une clé env explicite ≠ défaut code → source "env".
     // (bench test_config ne surcharge pas les réglages runtime : ici on
-    // prouve juste "default" + la structure complète des 15 clés.)
-    assert_eq!(body["settings"].as_object().unwrap().len(), 15);
+    // prouve juste "default" + la structure complète des 16 clés — 15
+    // historiques + docia_analysis_budget_secs, plan 2026-12-14.)
+    assert_eq!(body["settings"].as_object().unwrap().len(), 16);
     common::teardown_db(&bench.db_name).await;
 }
 

@@ -64,6 +64,7 @@ impl Processor for StubProcessor {
         _profile: &Profile,
         _temp_path: &std::path::Path,
         _settings: &doc_ia::settings::RuntimeSettings,
+        _cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ProcessorOutput, ProcessorError> {
         match self.mode {
             StubMode::Succes => Ok(ProcessorOutput {
@@ -539,6 +540,74 @@ async fn sweep_purge_les_analyses_cancellees_echues() {
 }
 
 // ---------------------------------------------------------------------------
+/// Task 3 (plan 2026-12-14) — plomberie annulation : le worker passe au
+/// processeur le token du registre (`AppState.cancel_tokens`). Analyse
+/// enregistrée → `Some(token)` ; jamais enregistrée → `None` (comportement
+/// historique).
+#[tokio::test]
+async fn worker_transmet_le_token_d_annulation_au_processeur() {
+    let Some(bench) = bench().await else { return };
+    insert_analysis(&bench.pool, "a-token").await;
+    insert_job(&bench.pool, "j-token", "a-token").await;
+    backdate_job(&bench.pool, "j-token").await;
+    register_source(&bench.state, "a-token");
+    let token = bench.state.cree_token("a-token");
+
+    let vu = Arc::new(std::sync::Mutex::new(None::<Option<tokio_util::sync::CancellationToken>>));
+    let vu_stub = vu.clone();
+    let stub = TokenRecorder { vu: vu_stub };
+    assert!(run_once(&bench.state, Arc::new(stub)).await);
+
+    let recu = vu.lock().unwrap().clone();
+    assert!(
+        recu.is_some(),
+        "token du registre transmis au processeur"
+    );
+    assert_eq!(
+        recu.unwrap().as_ref().unwrap().clone(),
+        *token,
+        "le MÊME token que le registre"
+    );
+
+    // Analyse SANS token enregistré → None.
+    insert_analysis(&bench.pool, "a-sans").await;
+    insert_job(&bench.pool, "j-sans", "a-sans").await;
+    backdate_job(&bench.pool, "j-sans").await;
+    register_source(&bench.state, "a-sans");
+    let vu2 = Arc::new(std::sync::Mutex::new(None::<Option<tokio_util::sync::CancellationToken>>));
+    let vu2_stub = vu2.clone();
+    assert!(run_once(&bench.state, Arc::new(TokenRecorder { vu: vu2_stub })).await);
+    assert!(
+        vu2.lock().unwrap().clone().unwrap().is_none(),
+        "aucun token : None transmis (comportement historique)"
+    );
+    teardown_db(&bench.db_name).await;
+}
+
+/// Stub qui capture le token reçu (Task 3) — il termine tout de suite en
+/// succès (la logique d'annulation vit dans le processeur réel, Task 5).
+struct TokenRecorder {
+    vu: Arc<std::sync::Mutex<Option<Option<tokio_util::sync::CancellationToken>>>>,
+}
+
+#[async_trait]
+impl Processor for TokenRecorder {
+    async fn process(
+        &self,
+        _analysis_id: &str,
+        _profile: &Profile,
+        _temp_path: &std::path::Path,
+        _settings: &doc_ia::settings::RuntimeSettings,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<ProcessorOutput, ProcessorError> {
+        *self.vu.lock().unwrap() = Some(cancel.cloned());
+        Ok(ProcessorOutput {
+            result: AnalysisResult::default(),
+            text: String::new(),
+        })
+    }
+}
+
 // Task 4 (plan 2026-12-01-console-admin, spec §5.3) — le worker lit le
 // snapshot runtime : `docia_worker_enabled=false` = pause RUNTIME, aucun
 // claim (le job reste `pending`, source en place) ; reprise = convergence

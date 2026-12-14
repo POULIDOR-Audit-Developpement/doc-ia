@@ -57,6 +57,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # déjà dans Cargo.lock (déps transitives socle) — passage en direct.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 async-trait = "0.1"
+# Annulation utilisateur (plan 2026-12-14, Task 3) : CancellationToken par
+# analyse (registry AppState) — interruption coopérative aux checkpoints du
+# processeur + `select!` en vol de l'appel LLM (l'abandon du future coupe la
+# requête reqwest, reconstruite par appel).
+tokio-util = { version = "0.7", features = ["rt"] }
 # Encodage base64 de l'image 1ʳᵉ page pour la vision (v0.4, chat_json_v)
 # — déjà dans Cargo.lock via hub-client ; passage en direct.
 base64 = "0.22"

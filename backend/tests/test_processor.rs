@@ -129,7 +129,7 @@ async fn pdf_natif_et_stub_llm_produisent_une_classification() {
     );
 
     let out = processeur(&serveur.uri())
-        .process("a-happy", &profil(), &source, &settings_defaut())
+        .process("a-happy", &profil(), &source, &settings_defaut(), None)
         .await
         .expect("stub 200 : Ok attendu");
 
@@ -162,7 +162,7 @@ async fn docx_est_skipped_format_non_supporte() {
     std::fs::write(&source, b"PK\x03\x04 archive office factice").expect("écriture docx");
 
     let err = processeur(&serveur.uri())
-        .process("a-docx", &profil(), &source, &settings_defaut())
+        .process("a-docx", &profil(), &source, &settings_defaut(), None)
         .await
         .expect_err("docx : Skipped attendu");
 
@@ -196,7 +196,7 @@ async fn tiny_pdf_analyse_par_vision_meme_sans_texte() {
     let source = fichier_source(&fixtures_dir().join("tiny.pdf"), ".pdf");
 
     let out = processeur(&serveur.uri())
-        .process("a-tiny", &profil(), &source, &settings_defaut())
+        .process("a-tiny", &profil(), &source, &settings_defaut(), None)
         .await
         .expect("image présente : le LLM est consulté, Ok attendu");
 
@@ -230,7 +230,7 @@ async fn vision_systematique_meme_sous_seuil_eleve() {
     ])));
 
     let out = processeur
-        .process("a-seuil", &profil(), &source, &settings_defaut())
+        .process("a-seuil", &profil(), &source, &settings_defaut(), None)
         .await
         .expect("image présente : le LLM est consulté, Ok attendu");
 
@@ -258,7 +258,7 @@ async fn stub_offline_erreur_other_source_survit() {
     let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
 
     let err = processeur(&uri)
-        .process("a-offline", &profil(), &source, &settings_defaut())
+        .process("a-offline", &profil(), &source, &settings_defaut(), None)
         .await
         .expect_err("LLM injoignable : Other attendu");
 
@@ -291,7 +291,7 @@ async fn chat_payload_carries_image_for_native_pdf() {
     let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
 
     let out = processeur(&serveur.uri())
-        .process("a-vision", &profil(), &source, &settings_defaut())
+        .process("a-vision", &profil(), &source, &settings_defaut(), None)
         .await
         .expect("stub 200 : Ok attendu");
     assert_eq!(out.result.classification.len(), 1);
@@ -333,7 +333,7 @@ async fn vision_4xx_retries_text_only() {
     let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
 
     let out = processeur(&serveur.uri())
-        .process("a-4xx", &profil(), &source, &settings_defaut())
+        .process("a-4xx", &profil(), &source, &settings_defaut(), None)
         .await
         .expect("retry texte seul : Ok attendu");
     assert_eq!(out.result.classification.len(), 1, "propositions du 2ᵉ appel");

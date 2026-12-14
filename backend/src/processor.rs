@@ -40,6 +40,7 @@ use crate::prompt::build_prompt;
 use crate::settings::RuntimeSettings;
 use crate::types::{AnalysisResult, Profile};
 use crate::worker::{Processor, ProcessorError, ProcessorOutput};
+use tokio_util::sync::CancellationToken;
 
 /// Processeur texte v0.1 (extraction poppler/tesseract + LLM Ollama JSON).
 /// Ne porte PLUS de config figée (Task 4, plan 2026-12-01-console-admin) :
@@ -76,7 +77,11 @@ impl Processor for TextV1 {
         profile: &Profile,
         temp_path: &Path,
         settings: &RuntimeSettings,
+        cancel: Option<&CancellationToken>,
     ) -> Result<ProcessorOutput, ProcessorError> {
+        // Plomberie T3 : les checkpoints d'annulation vivent en Task 5 —
+        // conservé ici pour l'épinglage de signature, aucune logique encore.
+        let _ = cancel;
         // 1. Copie dans un TempDir dédié (purge automatique en fin de
         //    scope, y compris en erreur — spec §6.2 : le fichier source
         //    n'est jamais persisté).
