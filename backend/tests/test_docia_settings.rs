@@ -296,3 +296,34 @@ async fn ajuster_concurrence_croit_et_decroit() {
 
     common::teardown_db(&bench.db_name).await;
 }
+
+/// Fix 0.8.1 (troncature JSON sur gros documents) — deux nouveaux leviers :
+/// cap du texte prompté (`docia_prompt_max_chars`) et fenêtre de contexte
+/// (`docia_llm_num_ctx`, calée AU-DESSUS du cap : 24k chars ≈ 6-7k tokens
+/// « rentrent » dans 16384 avec l'image vision et le système).
+#[test]
+fn cap_prompt_et_num_ctx_defauts_et_plages() {
+    let mut settings = RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new()));
+    // Défauts littéraux (miroir temperature/worker_enabled — pas d'env).
+    assert_eq!(settings.get_json("docia_prompt_max_chars"), Some(json!(24000)));
+    assert_eq!(settings.get_json("docia_llm_num_ctx"), Some(json!(16384)));
+    // Plages acceptées.
+    assert!(settings.set_json("docia_prompt_max_chars", &json!(12000)).is_ok());
+    assert!(settings.set_json("docia_llm_num_ctx", &json!(8192)).is_ok());
+    assert_eq!(settings.get_json("docia_prompt_max_chars"), Some(json!(12000)));
+    assert_eq!(settings.get_json("docia_llm_num_ctx"), Some(json!(8192)));
+    // Bornes exactes.
+    assert!(settings.set_json("docia_prompt_max_chars", &json!(1000)).is_ok());
+    assert!(settings.set_json("docia_prompt_max_chars", &json!(200000)).is_ok());
+    assert!(settings.set_json("docia_llm_num_ctx", &json!(512)).is_ok());
+    assert!(settings.set_json("docia_llm_num_ctx", &json!(32768)).is_ok());
+    // Hors plage → refus sans mutation.
+    assert!(settings.set_json("docia_prompt_max_chars", &json!(999)).is_err());
+    assert!(settings.set_json("docia_prompt_max_chars", &json!(200001)).is_err());
+    assert!(settings.set_json("docia_llm_num_ctx", &json!(511)).is_err());
+    assert!(settings.set_json("docia_llm_num_ctx", &json!(32769)).is_err());
+    assert!(
+        settings.get_json("docia_llm_num_ctx") == Some(json!(32768)),
+        "refus = aucune mutation"
+    );
+}

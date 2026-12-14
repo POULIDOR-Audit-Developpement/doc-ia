@@ -657,3 +657,64 @@ async fn annulation_en_vol_coupe_l_appel_llm() {
     );
     assert!(source.exists(), "la source survit à l'interruption");
 }
+
+// ---------------------------------------------------------------------------
+// Fix 0.8.1 — cap du texte prompté (troncature JSON sur gros documents).
+// ---------------------------------------------------------------------------
+
+/// Helper pur : sous le cap → texte intact SANS marqueur ; au-dessus →
+/// `max` premiers caractères + marqueur avec le compte omis (coupure aux
+/// frontières de char, jamais d'octetcoupé UTF-8).
+#[test]
+fn tronquer_pour_prompt_cap_et_marqueur() {
+    let court = "CONTRAT DE TRAVAIL";
+    assert_eq!(
+        doc_ia::processor::tronquer_pour_prompt(court, 500),
+        court,
+        "sous le cap : texte intact, aucun marqueur"
+    );
+    let long = "x".repeat(600);
+    let coupe = doc_ia::processor::tronquer_pour_prompt(&long, 500);
+    assert!(
+        coupe.starts_with(&"x".repeat(500)),
+        "les 500 premiers caractères sont conservés"
+    );
+    assert!(
+        coupe.contains("[… document tronqué — 100 caractères omis …]"),
+        "marqueur avec le compte omis : {coupe}"
+    );
+    assert!(coupe.chars().count() > 500, "le marqueur s'ajoute au cap");
+    // Frontières UTF-8 : texte multibyte, coupure SANS panic.
+    let accents = "éàçù€".repeat(300); // 1500 chars multibytes
+    let coupe2 = doc_ia::processor::tronquer_pour_prompt(&accents, 999);
+    assert!(coupe2.starts_with(&"éàçù€".repeat(199)), "coupure aux chars");
+}
+
+/// Wiring processeur : cap dépassé → le message user reçu par Ollama
+/// porte le marqueur (le texte STOCKÉ dans result reste complet).
+#[tokio::test]
+async fn prompt_cappe_le_texte_avant_l_appel_llm() {
+    let serveur = MockServer::start().await;
+    monter_stub_llm(&serveur).await;
+    let source = fichier_source(&fixtures_dir().join("sample_native.pdf"), ".pdf");
+    let mut settings = settings_defaut();
+    settings.docia_prompt_max_chars = 50; // cap volontairement minuscule
+
+    let out = processeur(&serveur.uri())
+        .process("a-cap", &profil(), &source, &settings, None)
+        .await
+        .expect("stub 200 : Ok attendu");
+
+    let requetes = serveur.received_requests().await.expect("requêtes reçues");
+    let corps: serde_json::Value = serde_json::from_slice(&requetes[0].body).expect("corps JSON");
+    let message = corps["messages"][1]["content"].as_str().expect("content");
+    assert!(
+        message.contains("[… document tronqué"),
+        "le prompt EST capé (marqueur présent) : {message}"
+    );
+    // Le texte STOCKÉ reste complet (audit) : pas de marqueur dans result.
+    assert!(
+        !out.text.contains("[… document tronqué"),
+        "le texte persisté n'est jamais capé"
+    );
+}
