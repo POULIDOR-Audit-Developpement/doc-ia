@@ -36,7 +36,7 @@ use common::{
     bench_api, file_part, multipart_request, request, service_token_for, serve, text_part,
     StubProcessor,
 };
-use doc_ia::worker::run_once;
+use doc_ia::worker::{run_once, Processor};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1092,5 +1092,221 @@ async fn engine_expose_le_breaker_ouvert() {
     let (_, body) = serve(bench.router.clone(), req).await;
     assert_eq!(body["ollama_breaker_open"], false);
     assert!(body["ollama_breaker_reason"].is_null());
+    common::teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 7 (plan 2026-12-14) — POST /api/v1/analyses/{id}/cancel.
+// ---------------------------------------------------------------------------
+
+use tokio_util::sync::CancellationToken;
+use std::time::Duration;
+
+/// Stub qui ATTEND l'annulation (test cancel running) : sélectionne le
+/// token ; garde-fou 5 s → Ok (le test échouera alors sur le statut).
+struct AttendsToken;
+
+#[async_trait::async_trait]
+impl Processor for AttendsToken {
+    async fn process(
+        &self,
+        _analysis_id: &str,
+        _profile: &doc_ia::types::Profile,
+        _temp_path: &std::path::Path,
+        _settings: &doc_ia::settings::RuntimeSettings,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<doc_ia::worker::ProcessorOutput, doc_ia::worker::ProcessorError> {
+        match cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => Err(doc_ia::worker::ProcessorError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_secs(5)) => Ok(
+                    doc_ia::worker::ProcessorOutput {
+                        result: doc_ia::types::AnalysisResult::default(),
+                        text: String::new(),
+                    },
+                ),
+            },
+            None => {
+                // Pas de token au claim (course cancel/claim — la route
+                // créera le token PENDANT ce sommeil) : le stub reste en
+                // vol 700 ms pour que le test observe le job `running`,
+                // puis Ok — le worker tranchera à la persistance fraîche.
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                Ok(doc_ia::worker::ProcessorOutput {
+                    result: doc_ia::types::AnalysisResult::default(),
+                    text: String::new(),
+                })
+            }
+        }
+    }
+}
+
+/// Cancel d'une analyse `pending` (job jamais claimé) : 200, job
+/// supprimé, analyse `cancelled` + finished_at, source purgée (entrée
+/// temp_paths retirée, fichier supprimé).
+#[tokio::test]
+async fn cancel_pending_200_purge_et_supprime_job() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet_pending(&bench).await;
+    assert!(
+        bench.state.temp_paths.lock().unwrap().contains_key(&id),
+        "pré-requis : la source est enregistrée par le POST"
+    );
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/cancel"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["status"], "cancelled");
+
+    let (jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE analysis_id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture jobs");
+    assert_eq!(jobs, 0, "job pending supprimé");
+    let (status_bdd, finished): (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, finished_at FROM analyses WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture analyse");
+    assert_eq!(status_bdd, "cancelled");
+    assert!(finished.is_some(), "état final horodaté");
+    assert!(
+        !bench.state.temp_paths.lock().unwrap().contains_key(&id),
+        "source purgée (entrée retirée + fichier supprimé)"
+    );
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// Amorce : POST analyse SANS traitement (job pending). Retourne l'id.
+async fn soumet_pending(bench: &common::BenchApi) -> String {
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = multipart_request(
+        "/api/v1/analyses",
+        Some(&token),
+        &[
+            file_part("file", "contrat.pdf", "application/pdf", b"%PDF-1.4 test".to_vec()),
+            text_part("profile", &json!({
+                "categories": [{"code": "contrat", "label": "Contrat"}],
+                "fields": []
+            }).to_string()),
+        ],
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "POST : {body}");
+    body["id"].as_str().expect("id présent").to_string()
+}
+
+/// Cancel d'une analyse `running` (job en vol) : 202 + token signalé ;
+/// le worker converge `cancelled` (le stub attend le token).
+#[tokio::test]
+async fn cancel_running_202_puis_worker_converge_cancelled() {
+    let Some(bench) = bench_api(&[], Arc::new(AttendsToken)).await else { return };
+    let id = soumet_pending(&bench).await;
+
+    // Traitement EN VOL : le stub attend le token (spawné, pas awaited).
+    let state_vol = bench.state.clone();
+    let handle = tokio::spawn(async move { run_once(&state_vol, Arc::new(AttendsToken)).await });
+    tokio::time::sleep(Duration::from_millis(300)).await; // claim + attente stub
+    let (running,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE analysis_id = $1 AND state = 'running'")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture job en vol");
+    assert_eq!(running, 1, "pré-requis : job en vol (claimé)");
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/cancel"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "body : {body}");
+    assert_eq!(body["cancel_requested"], true);
+
+    // Le stub se réveille → Cancelled → worker converge `cancelled`.
+    let traite = tokio::join!(handle).0.expect("run_once ne panique pas");
+    assert!(traite, "le job en vol a été finalisé annulé");
+    let (status_bdd,): (String,) =
+        sqlx::query_as("SELECT status FROM analyses WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture analyse");
+    assert_eq!(status_bdd, "cancelled", "convergence par le worker");
+    let (state_job,): (String,) =
+        sqlx::query_as("SELECT state FROM jobs WHERE analysis_id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture job");
+    assert_eq!(state_job, "cancelled");
+    assert!(
+        bench.state.token_de(&id).is_none(),
+        "token retiré du registre en finalisation"
+    );
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// Cancel d'une analyse terminale : 409 `deja_terminee`, AUCUNE écriture.
+#[tokio::test]
+async fn cancel_terminal_409() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let id = soumet_et_termine(&bench).await;
+
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request(
+        "POST",
+        &format!("/api/v1/analyses/{id}/cancel"),
+        Some(&token),
+        None,
+    );
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::CONFLICT, "body : {body}");
+    assert_eq!(body["error"], "deja_terminee");
+    let (status_bdd,): (String,) =
+        sqlx::query_as("SELECT status FROM analyses WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&bench.pool)
+            .await
+            .expect("lecture analyse");
+    assert_eq!(status_bdd, "done", "aucune écriture sur terminal");
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// Cancel d'un id inconnu → 404. Sans token → 401. Rôle user → 403
+/// socle byte-exact (composite console+M2M, miroir reprocess).
+#[tokio::test]
+async fn cancel_404_401_403() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    // 404.
+    let token = service_token_for(&bench.key, "ged-am");
+    let req = request("POST", "/api/v1/analyses/inconnu/cancel", Some(&token), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body : {body}");
+    // 401.
+    let req = request("POST", "/api/v1/analyses/inconnu/cancel", None, None);
+    let (status, _) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // 403 (rôle user, composite : ni service ni admin).
+    let user = common::token_for(&bench.key, "alice", "user");
+    let req = request("POST", "/api/v1/analyses/inconnu/cancel", Some(&user), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body : {body}");
+    assert_eq!(
+        body["detail"],
+        "Rôle insuffisant. Requis: admin, Actuel: user"
+    );
     common::teardown_db(&bench.db_name).await;
 }

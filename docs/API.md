@@ -21,10 +21,11 @@ déclarés y figurent ; premier consommateur : ged-am).
 4. [GET /api/v1/analyses/{id}](#get-apiv1analysesid)
 5. [GET /api/v1/models](#get-apiv1models)
 6. [POST /api/v1/analyses/{id}/reprocess](#post-apiv1analysesidreprocess)
-7. [GET /api/v1/admin/analyses (console)](#get-apiv1adminanalyses-console)
-8. [Warnings & sémantique du résultat](#warnings--sémantique-du-résultat)
-9. [Codes d'erreur](#codes-derreur)
-10. [Limites & quotas](#limites--quotas)
+7. [POST /api/v1/analyses/{id}/cancel](#post-apiv1analysesidcancel)
+8. [GET /api/v1/admin/analyses (console)](#get-apiv1adminanalyses-console)
+9. [Warnings & sémantique du résultat](#warnings--sémantique-du-résultat)
+10. [Codes d'erreur](#codes-derreur)
+11. [Limites & quotas](#limites--quotas)
 
 ---
 
@@ -49,6 +50,7 @@ Deux portes d'entrée, gates socle hub-client (401/403 byte-exact) :
 | GET | `/api/v1/analyses/{id}` | service | Consulte une analyse → 200/404 |
 | GET | `/api/v1/models` | service **ou** admin | Santé du modèle d'analyse (`active` = snapshot runtime, v0.5) |
 | POST | `/api/v1/analyses/{id}/reprocess` | service **ou** admin | Ré-analyse → 202 (remplace les jobs `pending` ; **409** si un travail est en vol, v0.5) |
+| POST | `/api/v1/analyses/{id}/cancel` | service **ou** admin | Annule → 200 (pending) / **202** (running, convergence par le worker) / **409** terminal — statut final `cancelled` |
 | GET | `/api/v1/admin/analyses/{id}` | admin | **Détail complet** d'une analyse (résultat, profil, diagnostics — v0.5) |
 | GET | `/api/v1/admin/jobs` | admin | File de jobs (états, tentatives, backoff — v0.5) |
 | GET | `/api/v1/admin/stats` | admin | Agrégats (comptes, 24 h, durée moy., taux d'erreur — v0.5) |
@@ -162,6 +164,23 @@ Ré-analyse un document déjà soumis — **acte admin explicite** (spec §10).
 fichier source est **purgé** (conservation source : option future) — le
 reprocess est utile pour débloquer une analyse `pending` collée. La console
 désactive le bouton hors `pending` avec ces explications.
+
+## POST /api/v1/analyses/{id}/cancel
+
+Annule une analyse (plan 2026-12-14) — **acte admin explicite**, console ET
+apps du parc (composite service OU rôle app ≥ admin, miroir reprocess).
+
+| Code | Corps | Quand |
+|---|---|---|
+| 200 | `{"id": "<uuid>", "status": "cancelled"}` | Analyse `pending` : job supprimé + analyse `cancelled` + source purgée (immédiat) |
+| 202 | `{"id": "<uuid>", "status": "running", "cancel_requested": true}` | Travail **en vol** : token d'annulation signalé — le worker converge `cancelled` (interruption en vol de l'appel LLM ; un résultat déjà produit est abandonné à la persistance) |
+| 409 | `{"error": "deja_terminee", "detail": "deja_terminee"}` | Analyse terminale (`done`/`error`/`skipped`/`cancelled`) — **aucune écriture** |
+| 404 | `{"error": "Analyse introuvable", "detail": "Analyse introuvable"}` | Identifiant inconnu |
+
+Sémantique du statut `cancelled` (« Annulée ») : état final à part entière —
+ni `error` (le taux d'erreur ne se dégrade pas), ni `skipped` (format). La
+source est purgée comme pour tout état terminal : pas de reprocess d'une
+annulée. Les analyses annulées suivent la rétention standard.
 
 ## GET /api/v1/admin/analyses (console)
 

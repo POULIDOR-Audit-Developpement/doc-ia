@@ -453,6 +453,20 @@ async fn process_job(
         ))),
     };
 
+    // Annulation TARDIVE (Task 7, plan 2026-12-14) : le token peut avoir
+    // été créé APRÈS le claim (cancel d'une analyse déjà en vol) — le
+    // processeur a lu `cancel=None` et ses checkpoints ne voient rien.
+    // Relecture FRAÎCHE à la persistance : annulé → le résultat est
+    // abandonné, convergence `cancelled` (jamais `done` après un 202 de
+    // cancel).
+    if let Some(token) = state.token_de(analysis_id) {
+        if token.is_cancelled() {
+            info!("🚫 Analyse {analysis_id} : annulation tardive détectée à la persistance");
+            persist_cancelled(state, job_id, analysis_id).await;
+            return;
+        }
+    }
+
     // 5. Persistance selon l'issue du processeur (ruling 5 + plan
     //    2026-12-14) : Fatal → erreur finale immédiate (et breaker ouvert
     //    si la classe est IA), Cancelled → état `cancelled` (token retiré),
