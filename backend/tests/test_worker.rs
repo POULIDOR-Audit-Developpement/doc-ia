@@ -484,6 +484,60 @@ async fn purge_retention_supprime_les_vieilles_analyses_et_leurs_jobs() {
     teardown_db(&bench.db_name).await;
 }
 
+/// Task 1 (plan 2026-12-14) — `cancelled` est un état terminal à part
+/// entière : le sweep le purge au-delà de la rétention (pas d'accumulation
+/// permanente en base), une annulée récente est conservée.
+#[tokio::test]
+async fn sweep_purge_les_analyses_cancellees_echues() {
+    let Some(bench) = bench().await else { return };
+
+    // Analyse annulée échue : purgée (jobs liés d'abord — FK sans CASCADE).
+    sqlx::query(
+        "INSERT INTO analyses (id, status, profile, finished_at) \
+         VALUES ('a-c-old', 'cancelled', $1::jsonb, NOW() - interval '999 days')",
+    )
+    .bind(profil_json())
+    .execute(&bench.pool)
+    .await
+    .expect("INSERT annulée échue");
+    sqlx::query("INSERT INTO jobs (id, analysis_id, state) VALUES ('j-c-old', 'a-c-old', 'cancelled')")
+        .execute(&bench.pool)
+        .await
+        .expect("INSERT job annulé échue");
+
+    // Analyse annulée récente : conservée.
+    sqlx::query(
+        "INSERT INTO analyses (id, status, profile, finished_at) \
+         VALUES ('a-c-new', 'cancelled', $1::jsonb, NOW())",
+    )
+    .bind(profil_json())
+    .execute(&bench.pool)
+    .await
+    .expect("INSERT annulée récente");
+
+    let purged = sweep_retention(&bench.state).await;
+    assert_eq!(purged, 1, "seule l'annulée échue est purgée");
+    let vieille: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM analyses WHERE id = 'a-c-old'")
+            .fetch_optional(&bench.pool)
+            .await
+            .expect("lecture a-c-old");
+    assert_eq!(vieille, None, "annulée échue supprimée");
+    let job: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM jobs WHERE id = 'j-c-old'")
+            .fetch_optional(&bench.pool)
+            .await
+            .expect("lecture j-c-old");
+    assert_eq!(job, None, "job de l'annulée purgée supprimé aussi");
+    let recente: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM analyses WHERE id = 'a-c-new'")
+            .fetch_optional(&bench.pool)
+            .await
+            .expect("lecture a-c-new");
+    assert!(recente.is_some(), "annulée récente conservée");
+    teardown_db(&bench.db_name).await;
+}
+
 // ---------------------------------------------------------------------------
 // Task 4 (plan 2026-12-01-console-admin, spec §5.3) — le worker lit le
 // snapshot runtime : `docia_worker_enabled=false` = pause RUNTIME, aucun

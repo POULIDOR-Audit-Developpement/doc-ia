@@ -112,7 +112,7 @@ pub struct AnalysisResult {
 
 /// Cycle de vie d'une analyse — sérialisé/désérialisé en lowercase
 /// (miroir du CHECK SQL `status IN ('pending','running','done','error',
-/// 'skipped')`, Task 3).
+/// 'skipped','cancelled')`, migrations 100 + 120).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResultStatus {
@@ -121,6 +121,10 @@ pub enum ResultStatus {
     Done,
     Error,
     Skipped,
+    /// Annulée par l'utilisateur (route cancel — plan 2026-12-14) :
+    /// état final à part entière, distinct de `Skipped` (format non
+    /// analysable) et de `Error` (incident IA).
+    Cancelled,
 }
 
 impl ResultStatus {
@@ -133,6 +137,7 @@ impl ResultStatus {
             ResultStatus::Done => "done",
             ResultStatus::Error => "error",
             ResultStatus::Skipped => "skipped",
+            ResultStatus::Cancelled => "cancelled",
         }
     }
 }

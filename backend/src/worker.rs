@@ -548,10 +548,10 @@ async fn fail_job(state: &Arc<AppState>, job_id: &str, analysis_id: &str, attemp
     }
 }
 
-/// Purge rétention (plan Task 6) : analyses `done/error/skipped` terminées
-/// depuis plus de `DOCIA_RESULT_RETENTION_DAYS` → DELETE. Les jobs liés
-/// sont supprimés DANS LA MÊME TRANSACTION, avant les analyses (FK sans
-/// CASCADE, migration 100). Stateless — boot puis toutes les 24 h.
+/// Purge rétention (plan Task 6) : analyses `done/error/skipped/cancelled`
+/// terminées depuis plus de `DOCIA_RESULT_RETENTION_DAYS` → DELETE. Les
+/// jobs liés sont supprimés DANS LA MÊME TRANSACTION, avant les analyses
+/// (FK sans CASCADE, migration 100). Stateless — boot puis toutes les 24 h.
 /// `finished_at IS NOT NULL` : une analyse finale jamais horodatée n'est
 /// JAMAIS purgée (conservatrice). Retourne le nombre d'analyses purgées.
 pub async fn sweep_retention(state: &Arc<AppState>) -> usize {
@@ -561,8 +561,10 @@ pub async fn sweep_retention(state: &Arc<AppState>) -> usize {
         .settings_snapshot()
         .docia_result_retention_days
         .min(i32::MAX as u64) as i32;
+    // `cancelled` inclus (Task 1, plan 2026-12-14) : une analyse annulée
+    // est un état terminal à part entière — pas d'accumulation permanente.
     let critere =
-        "status IN ('done','error','skipped') AND finished_at IS NOT NULL \
+        "status IN ('done','error','skipped','cancelled') AND finished_at IS NOT NULL \
          AND finished_at < NOW() - make_interval(days => $1)";
     let mut tx = match state.pool().begin().await {
         Ok(tx) => tx,
