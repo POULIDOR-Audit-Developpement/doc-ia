@@ -33,7 +33,7 @@ share:
   - path: /api/v1/analyses/{id}
     method: GET
     ia:
-      description: "Consulte le résultat d'une analyse : statut (pending|running|done|error|skipped), résultat complet niché sous \"result\" (texte extrait + classification avec niveaux de confiance auto-déclarés, champs extraits typés, warnings — ex. categorie_hors_liste_rejetee, texte_insuffisant, format_non_supporte), error si status \"error\". 404 si l'identifiant est inconnu."
+      description: "Consulte le résultat d'une analyse : statut (pending|running|done|error|skipped|cancelled), résultat complet niché sous \"result\" (texte extrait + classification avec niveaux de confiance auto-déclarés, champs extraits typés, warnings — ex. categorie_hors_liste_rejetee, texte_insuffisant, format_non_supporte), error si status \"error\". \"cancelled\" = annulée par l'utilisateur (POST cancel). 404 si l'identifiant est inconnu."
       example: |
         GET /api/v1/analyses/{id}
         → 200 :
@@ -72,4 +72,16 @@ share:
         POST /api/v1/analyses/{id}/reprocess
         → 202 {"id": "…", "status": "pending"}
       name: "Ré-analyser un document"
+      klass: "write"
+
+  - path: /api/v1/analyses/{id}/cancel
+    method: POST
+    ia:
+      description: "Annule une analyse (admin console OU app appelante) : pending → 200 {\"id\":…, \"status\":\"cancelled\"} (job supprimé, source purgée, état final immédiat) ; running → 202 {…, \"cancel_requested\": true} (token d'annulation signalé : interruption en vol de l'appel LLM, convergence \"cancelled\" par le worker — un résultat déjà produit est abandonné) ; terminal (done|error|skipped|cancelled) → 409 deja_terminee. Les analyses annulées suivent la rétention standard et ne comptent PAS dans le taux d'erreur."
+      example: |
+        POST /api/v1/analyses/{id}/cancel
+        → 200 {"id": "…", "status": "cancelled"}           (pending)
+        → 202 {"id": "…", "status": "running", "cancel_requested": true}  (en vol)
+        → 409 {"error": "deja_terminee"}                    (terminal)
+      name: "Annuler une analyse"
       klass: "write"

@@ -92,6 +92,17 @@ export default function EngineTab() {
         {engineQuery.isLoading && <p className="data-loading">Chargement du moteur…</p>}
         {engine && (
           <>
+            {/* Circuit breaker Ollama (Task 8, plan 2026-12-14) : ouvert =
+                analyses en attente SANS brûler de tentatives — l'admin voit
+                POURQUOI la file attend (panne ou modèle absent) et quand
+                la reprise est automatique. */}
+            {engine.ollama_breaker_open && (
+              <div className="hub-alert hub-alert-warning" role="status">
+                {engine.ollama_breaker_reason === 'modele_absent'
+                  ? `Modèle « ${engine.active} » absent d'Ollama — les analyses en attente sont mises de côté (aucune tentative brûlée). Reprise automatique dès l'installation du modèle (Réglages ou docker).`
+                  : 'Ollama injoignable — les analyses en attente sont mises de côté (aucune tentative brûlée). Reprise automatique dès le retour du service.'}
+              </div>
+            )}
             <p style={{ display: 'flex', gap: 'var(--hub-space-2)', alignItems: 'center', flexWrap: 'wrap' }}>
               <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
                 Actif :

@@ -16,18 +16,106 @@
 //!   client Ollama est construit UNE seule fois) ;
 //! - [`AppState::semaphore`] : borne de concurrence des analyses
 //!   (`DOCIA_MAX_CONCURRENT_ANALYSES`, défaut 1 — ruling 3).
+//! - [`AppState::cancel_tokens`] : tokens d'annulation par analyse (route
+//!   cancel → worker, plan 2026-12-14) ;
+//! - [`AppState::ollama_breaker`] : circuit breaker Ollama (failure-driven,
+//!   plan 2026-12-14).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
 use crate::settings::RuntimeSettings;
 use crate::worker::Processor;
+
+/// Circuit breaker Ollama (plan 2026-12-14, design §B, affinement
+/// failure-driven) : OUVERT sur échec IA observé (classe `Fatal` Ollama —
+/// worker.rs::raison_breaker), refermé par sonde courte throttlée tant
+/// qu'il est ouvert. Fermé = zéro sonde (régime normal inchangé). Pendant
+/// l'ouverture, `run_once` ne claim PAS : les jobs restent `pending`,
+/// tentatives intactes, reprise automatique dès que la sonde re-réussit.
+pub struct OllamaBreaker {
+    ouvert: AtomicBool,
+    /// Raison d'ouverture : `"panne"` (injoignable/timeout) ou
+    /// `"modele_absent"` (4xx, ex. `docia_model` erroné) — exposée au
+    /// moteur console (`/api/v1/admin/engine`).
+    raison: Mutex<Option<&'static str>>,
+    derniere_sonde: Mutex<Option<Instant>>,
+}
+
+impl OllamaBreaker {
+    pub const THROTTLE_SONDE: Duration = Duration::from_secs(10);
+
+    pub const fn new() -> OllamaBreaker {
+        OllamaBreaker {
+            ouvert: AtomicBool::new(false),
+            raison: Mutex::new(None),
+            derniere_sonde: Mutex::new(None),
+        }
+    }
+
+    pub fn est_ouvert(&self) -> bool {
+        self.ouvert.load(Ordering::Relaxed)
+    }
+
+    pub fn raison(&self) -> Option<&'static str> {
+        self.raison
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .copied()
+    }
+
+    pub fn ouvrir(&self, raison: &'static str) {
+        *self
+            .raison
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(raison);
+        self.ouvert.store(true, Ordering::Relaxed);
+    }
+
+    pub fn fermer(&self) {
+        self.ouvert.store(false, Ordering::Relaxed);
+        *self
+            .raison
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// La sonde est-elle autorisée MAINTENANT ? Ouvert + dernière sonde
+    /// < 10 s → false (pas de marteau sur un service mort) ; fermé → la
+    /// méthode n'est pas appelée (zéro sonde en régime normal).
+    pub fn sonde_autorisee(&self) -> bool {
+        let derniere = *self
+            .derniere_sonde
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match derniere {
+            Some(t) => t.elapsed() >= Self::THROTTLE_SONDE,
+            None => true,
+        }
+    }
+
+    pub fn noter_sonde(&self) {
+        *self
+            .derniere_sonde
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    }
+}
+
+impl Default for OllamaBreaker {
+    fn default() -> OllamaBreaker {
+        OllamaBreaker::new()
+    }
+}
 
 /// État complet partagé par le worker et les routes métier (Task 8+).
 pub struct AppState {
@@ -67,6 +155,14 @@ pub struct AppState {
     /// ([`crate::settings::reconcile_if_degraded`], tick du worker + GET
     /// settings) dès qu'une lecture réussit.
     pub settings_degraded: AtomicBool,
+    /// Circuit breaker Ollama (plan 2026-12-14 — voir [`OllamaBreaker`]).
+    pub ollama_breaker: OllamaBreaker,
+    /// Tokens d'annulation par analyse (plan 2026-12-14, Task 3) :
+    /// créés À LA DEMANDE par la route cancel (analyse `running`), lus par
+    /// le worker au claim (`process_job`), retirés en finalisation. In-memory :
+    /// vide au boot (un crash purgera les jobs `running` via
+    /// `reset_orphans`, l'annulation ne survit pas au redémarrage).
+    pub cancel_tokens: Mutex<HashMap<String, Arc<CancellationToken>>>,
 }
 
 impl AppState {
@@ -90,6 +186,8 @@ impl AppState {
             settings: RwLock::new(RuntimeSettings::from_config(&cfg)),
             settings_write: tokio::sync::Mutex::new(()),
             settings_degraded: AtomicBool::new(false),
+            ollama_breaker: OllamaBreaker::new(),
+            cancel_tokens: Mutex::new(HashMap::new()),
         })
     }
 
@@ -142,5 +240,38 @@ impl AppState {
     /// réconciliation : la lecture des overrides reste à faire).
     pub fn marquer_settings_degrades(&self) {
         self.settings_degraded.store(true, Ordering::Relaxed);
+    }
+
+    // ------------------------------------------------------------------
+    // Tokens d'annulation (plan 2026-12-14, Task 3)
+    // ------------------------------------------------------------------
+
+    /// Token d'une analyse, s'il a été créé par la route cancel.
+    pub fn token_de(&self, analysis_id: &str) -> Option<Arc<CancellationToken>> {
+        self.cancel_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(analysis_id)
+            .cloned()
+    }
+
+    /// Token existant ou créé À LA DEMANDE (route cancel sur une analyse
+    /// `running`) — le worker le lira au prochain checkpoint du processeur.
+    pub fn cree_token(&self, analysis_id: &str) -> Arc<CancellationToken> {
+        self.cancel_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(analysis_id.to_string())
+            .or_insert_with(|| Arc::new(CancellationToken::new()))
+            .clone()
+    }
+
+    /// Retrait en finalisation (`persist_cancelled`) — pas de fuite d'entrée
+    /// (miroir `temp_paths`, D-③).
+    pub fn retire_token(&self, analysis_id: &str) {
+        self.cancel_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(analysis_id);
     }
 }

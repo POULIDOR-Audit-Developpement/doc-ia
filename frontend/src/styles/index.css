@@ -146,6 +146,13 @@
   color: var(--hub-color-danger);
 }
 
+/* Annulée (plan 2026-12-14) : terminal NEUTRE — même teinte muted que
+   « Ignorée » (ni succès, ni échec : c'est un acte utilisateur). */
+.docia-badge-cancelled {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
 /* ============ Shell applicatif (hub-shell > header > hub-container) ============ */
 /* Recette canonique HUBCSS (HOW2USE.md). Le header global est HORS périmètre
    HUBCSS : sa barre (surface, ombre, répartition, empilement mobile) se style

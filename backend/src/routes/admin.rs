@@ -47,6 +47,7 @@ use hub_client::auth::{
 };
 
 use crate::ollama::OllamaClient;
+use crate::worker::retirer_chemin_source;
 use crate::state::AppState;
 
 /// Routeur admin — DEUX gates par sous-routeur : M2M (service-account,
@@ -57,6 +58,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     let m2m = Router::new()
         .route("/api/v1/models", get(models))
         .route("/api/v1/analyses/{id}/reprocess", post(reprocess))
+        .route("/api/v1/analyses/{id}/cancel", post(cancel))
         // DÉCLARATIF : cette extension n'est jamais extraite par les handlers
         // (le gate effectif est le composite `autorise_console` en tête de
         // handler, 403 byte-exact socle) — ne pas s'y fier pour sécuriser.
@@ -272,6 +274,159 @@ async fn reprocess(
     (StatusCode::ACCEPTED, Json(json!({ "id": analysis_id, "status": "pending" }))).into_response()
 }
 
+/// POST /api/v1/analyses/{id}/cancel — annulation utilisateur (Task 7,
+/// plan 2026-12-14) : console (`require_role` via le composite) ET M2M
+/// (service-account, miroir reprocess — amendement d'approbation).
+/// - `pending` → 200 : job DELETE + analyse `cancelled` + purge (tx) ;
+/// - `running` → 202 : token d'annulation créé/signalé, le worker
+///   converge `cancelled` (interruption en vol par le processeur) ;
+/// - terminal → 409 `deja_terminee`, AUCUNE écriture.
+async fn cancel(
+    State(state): State<Arc<AppState>>,
+    Path(analysis_id): Path<String>,
+    user: HubUser,
+) -> Response {
+    // Console OU M2M : gate composite en tête de handler (miroir reprocess).
+    let app_slug = &state.socle.cfg.app_slug;
+    if !autorise_console(&user.user, app_slug) {
+        return refus_console(&user.user, app_slug);
+    }
+    // 1. 404 AVANT toute écriture (id inconnu).
+    let existe = sqlx::query_as::<_, (String,)>("SELECT id FROM analyses WHERE id = $1")
+        .bind(&analysis_id)
+        .fetch_optional(state.pool())
+        .await;
+    match existe {
+        Err(err) => {
+            error!("❌ Cancel {analysis_id} : lecture analyse : {err}");
+            return erreur(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Opération impossible : {err}"),
+            );
+        }
+        Ok(None) => return erreur(StatusCode::NOT_FOUND, "Analyse introuvable"),
+        Ok(Some(_)) => {}
+    }
+
+    // 2. Lecture du statut : terminal → 409 sans écriture.
+    let (statut,): (String,) =
+        match sqlx::query_as("SELECT status FROM analyses WHERE id = $1")
+            .bind(&analysis_id)
+            .fetch_one(state.pool())
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                error!("❌ Cancel {analysis_id} : lecture statut : {err}");
+                return erreur(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Opération impossible : {err}"),
+                );
+            }
+        };
+    if matches!(statut.as_str(), "done" | "error" | "skipped" | "cancelled") {
+        warn!("⛔ Cancel {analysis_id} refusé : déjà terminée ({statut})");
+        return erreur(StatusCode::CONFLICT, "deja_terminee");
+    }
+
+    // 3. `pending` : job DELETE + analyse `cancelled` DANS UNE tx, avec
+    //    guards anti-course (le claim concurrent fait basculer vers le
+    //    chemin running : 0 ligne supprimée = le job vient d'être claimé).
+    if statut == "pending" {
+        let mut tx = match state.pool().begin().await {
+            Ok(tx) => tx,
+            Err(err) => {
+                error!("❌ Cancel {analysis_id} : transaction : {err}");
+                return erreur(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Opération impossible : {err}"),
+                );
+            }
+        };
+        let supprimes = sqlx::query("DELETE FROM jobs WHERE analysis_id = $1 AND state = 'pending'")
+            .bind(&analysis_id)
+            .execute(&mut *tx)
+            .await;
+        let supprimes = match supprimes {
+            Ok(res) => res.rows_affected(),
+            Err(err) => {
+                error!("❌ Cancel {analysis_id} : suppression job pending : {err}");
+                return erreur(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Opération impossible : {err}"),
+                );
+            }
+        };
+        if supprimes == 0 {
+            // Course claim/cancel : l'analyse vient de passer `running` —
+            // la tx est abandonnée (DROP = rollback) et on bascule sur le
+            // chemin token ci-dessous (statut relu à la volée : le guard
+            // `running` a été vu à l'étape 2, le claim est imminent).
+            info!("↩️ Cancel {analysis_id} : job claimé entre-temps — annulation en vol");
+        } else {
+            let ecrit = sqlx::query(
+                "UPDATE analyses SET status='cancelled', finished_at=NOW(), updated_at=NOW() \
+                 WHERE id = $1 AND status = 'pending'",
+            )
+            .bind(&analysis_id)
+            .execute(&mut *tx)
+            .await;
+            match ecrit {
+                Ok(res) if res.rows_affected() == 1 => match tx.commit().await {
+                    Ok(_) => {
+                        retirer_chemin_source(&state, &analysis_id).await;
+                        state.retire_token(&analysis_id);
+                        info!(
+                            "🚫 Analyse {analysis_id} annulée (pending) — job supprimé, source purgée"
+                        );
+                        return (
+                            StatusCode::OK,
+                            Json(json!({ "id": analysis_id, "status": "cancelled" })),
+                        )
+                            .into_response();
+                    }
+                    Err(err) => {
+                        error!("❌ Cancel {analysis_id} : commit : {err}");
+                        return erreur(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Opération impossible : {err}"),
+                        );
+                    }
+                },
+                Ok(_) => {
+                    // Guard status violé (convergence concurrente) — 409.
+                    return erreur(StatusCode::CONFLICT, "deja_terminee");
+                }
+                Err(err) => {
+                    error!("❌ Cancel {analysis_id} : update analyse : {err}");
+                    return erreur(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Opération impossible : {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. `running` (ou course pending→running) : token créé/signalé — le
+    //    worker finalisera (`persist_cancelled`, interruption en vol par
+    //    le processeur). 202 async comme le POST d'analyse.
+    let token = state.cree_token(&analysis_id);
+    token.cancel();
+    info!(
+        "🚫 Annulation demandée pour {analysis_id} (running) — convergence par le worker"
+    );
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "id": analysis_id,
+            "status": "running",
+            "cancel_requested": true
+        })),
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // GET /api/v1/admin/analyses (Task 11) — liste console admin
 // ---------------------------------------------------------------------------
@@ -442,16 +597,14 @@ async fn admin_jobs(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Res
 /// (erreur / terminales), profondeur de file, rétention active (snapshot).
 async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
     let _ = guard;
-    let row = sqlx::query_as::<
-        _,
-        (i64, i64, i64, i64, i64, i64, i64, i64, Option<f64>),
-    >(
+    let row = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64, i64, Option<f64>)>(
         "SELECT \
          COUNT(*) FILTER (WHERE status = 'pending'), \
          COUNT(*) FILTER (WHERE status = 'running'), \
          COUNT(*) FILTER (WHERE status = 'done'), \
          COUNT(*) FILTER (WHERE status = 'skipped'), \
          COUNT(*) FILTER (WHERE status = 'error'), \
+         COUNT(*) FILTER (WHERE status = 'cancelled'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'done'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'error'), \
@@ -461,7 +614,7 @@ async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
     )
     .fetch_one(state.pool())
     .await;
-    let (p, r, d, s, e, h24_total, h24_done, h24_error, avg) = match row {
+    let (p, r, d, s, e, c, h24_total, h24_done, h24_error, avg) = match row {
         Ok(row) => row,
         Err(err) => {
             error!("❌ Stats admin : {err}");
@@ -486,14 +639,17 @@ async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
             );
         }
     };
-    let terminales = d + s + e;
+    // Task 6 (plan 2026-12-14) : `cancelled` = terminal NON-erreur —
+    // au dénominateur, jamais au numérateur (une annulation ne dégrade
+    // pas le taux d'erreur).
+    let terminales = d + s + e + c;
     let error_rate = if terminales > 0 {
         e as f64 / terminales as f64
     } else {
         0.0
     };
     Json(json!({
-        "counts": {"pending": p, "running": r, "done": d, "skipped": s, "error": e},
+        "counts": {"pending": p, "running": r, "done": d, "skipped": s, "error": e, "cancelled": c},
         "last_24h": {"total": h24_total, "done": h24_done, "error": h24_error},
         "avg_duration_secs": avg.unwrap_or(0.0),
         "error_rate": error_rate,
@@ -764,6 +920,11 @@ async fn admin_engine(State(state): State<Arc<AppState>>, guard: RoleGuard) -> R
         "loaded": loaded,
         "ollama_ok": ollama_ok,
         "worker_enabled": snapshot.docia_worker_enabled,
+        // Task 6 (plan 2026-12-14) : état du circuit breaker Ollama —
+        // l'admin voit POURQUOI les analyses attendent (panne ou modèle
+        // absent), sans consulter les logs.
+        "ollama_breaker_open": state.ollama_breaker.est_ouvert(),
+        "ollama_breaker_reason": state.ollama_breaker.raison(),
     }))
     .into_response()
 }

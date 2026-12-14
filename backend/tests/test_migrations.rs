@@ -10,6 +10,10 @@
 //! - INSERT valide (analysis + job) → lecture retourne les champs ;
 //! - index `analyses(status)` et `jobs(state, next_attempt_at)` présents.
 //!
+//! Migration `120_docia_cancelled_status.sql` (Task 1, plan 2026-12-14) :
+//! CHECK étendus avec `cancelled` — analyses ET jobs (annulation
+//! utilisateur, statut « Annulée »).
+//!
 //! PostgreSQL jetable du harness (porté ged-am, ruling C2) ; skip gracieux
 //! sans `DATABASE_URL`.
 
@@ -275,6 +279,69 @@ async fn migration_100_applies_despite_recorded_lower_version() {
             .await
             .unwrap();
     assert_eq!(marked.0, 1, "version 100 marquée appliquée");
+    pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+/// Migration `120_docia_cancelled_status.sql` (plan 2026-12-14-echecs-ia-
+/// abrege-annulation, Task 1) — le statut « annulée par l'utilisateur » :
+/// - CHECK analyses : `cancelled` accepté (6ᵉ valeur), `annule` rejeté ;
+/// - CHECK jobs : `cancelled` accepté sur `state` ;
+/// - round-trip d'une analyse annulée (finished_at posé côté worker).
+#[tokio::test]
+async fn migration_120_cancelled_status_accepte_et_rejette() {
+    let Some(db) = setup_test_db().await else { return };
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+
+    // 1. CHECK analyses : 'cancelled' accepté, 'annule' (fr) rejeté.
+    sqlx::query(
+        "INSERT INTO analyses (id, status, profile) VALUES ('a-cancel', 'cancelled', $1::jsonb)",
+    )
+    .bind(json!({"categories": [], "fields": []}))
+    .execute(&pool)
+    .await
+    .expect("status='cancelled' accepté par le CHECK analyses");
+    let mauvais = sqlx::query(
+        "INSERT INTO analyses (id, status, profile) VALUES ('a-annule', 'annule', $1::jsonb)",
+    )
+    .bind(json!({"categories": [], "fields": []}))
+    .execute(&pool)
+    .await;
+    assert!(
+        mauvais.is_err(),
+        "status='annule' doit violer le CHECK analyses_status_check"
+    );
+
+    // 2. CHECK jobs : state='cancelled' accepté (FK résolue sur a-cancel).
+    sqlx::query("INSERT INTO jobs (id, analysis_id, state) VALUES ('j-cancel', 'a-cancel', 'cancelled')")
+        .execute(&pool)
+        .await
+        .expect("state='cancelled' accepté par le CHECK jobs");
+    let bad_state = sqlx::query(
+        "INSERT INTO jobs (id, analysis_id, state) VALUES ('j-annule', 'a-cancel', 'annule')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(bad_state.is_err(), "state='annule' doit violer le CHECK jobs_state_check");
+
+    // 3. Round-trip : le worker posera finished_at (persist_cancelled T4).
+    let row: (String, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT status, finished_at FROM analyses WHERE id = 'a-cancel'")
+            .fetch_one(&pool)
+            .await
+            .expect("lecture analyse annulée");
+    assert_eq!(row.0, "cancelled");
+    sqlx::query("UPDATE analyses SET finished_at = NOW() WHERE id = 'a-cancel'")
+        .execute(&pool)
+        .await
+        .expect("finished_at posé");
+    let fini: (Option<chrono::DateTime<chrono::Utc>>,) =
+        sqlx::query_as("SELECT finished_at FROM analyses WHERE id = 'a-cancel'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(fini.0.is_some(), "finished_at horodaté");
 
     pool.close().await;
     teardown_db(&db.name).await;

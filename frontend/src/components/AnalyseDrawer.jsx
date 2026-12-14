@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { X } from 'lucide-react'
 import { useApiQuery } from '@poulidor/hub-socle'
 import { formatDateTime, formatDuration } from '../lib/format.js'
-import { ReprocessButton } from './AnalysesTab.jsx'
+import { ReprocessButton, CancelButton } from './AnalysesTab.jsx'
 
 // Drawer de détail d'analyse (Task 9, plan 2026-12-01-console-admin, spec
 // §6.1) : panneau latéral .docia-drawer — méta, classification (badge +
@@ -19,6 +19,7 @@ const STATUT_LABELS = {
   done: 'Terminée',
   skipped: 'Ignorée',
   error: 'Erreur',
+  cancelled: 'Annulée',
 }
 
 // Confidence 0..1 → « 87 % » (×100, arrondi ; absent → null).
@@ -68,6 +69,7 @@ export default function AnalyseDrawer({ id, onClose }) {
     auth: true,
   })
   const [notice, setNotice] = useState(null)
+  const [noticeCancel, setNoticeCancel] = useState(null)
   const [erreur, setErreur] = useState(null)
 
   // Échap referme le drawer (a11y clavier — aucune animation, fermeture sèche).
@@ -131,10 +133,18 @@ export default function AnalyseDrawer({ id, onClose }) {
               Analyse re-soumise — le résultat courant a été écrasé.
             </div>
           )}
+          {noticeCancel && (
+            <div className="hub-alert hub-alert-success" role="status" style={{ marginTop: 'var(--hub-space-3)' }}>
+              {noticeCancel.immediate
+                ? 'Analyse annulée.'
+                : 'Annulation demandée — l&apos;analyse converge « Annulée ».'}
+            </div>
+          )}
           {erreur && (
             <div className="hub-alert hub-alert-danger" role="alert" style={{ marginTop: 'var(--hub-space-3)' }}>
-              Reprocess impossible ({erreur.message}). Si l&apos;analyse vient de
-              démarrer, attendez la fin — le serveur refuse le reprocess en course (409).
+              Opération impossible ({erreur.message}). Si l&apos;analyse vient de
+              démarrer ou vient de finir, attendez la fin — le serveur refuse
+              reprocess et cancel en course (409).
             </div>
           )}
           {detail.error && (
@@ -281,6 +291,20 @@ export default function AnalyseDrawer({ id, onClose }) {
               }}
               onError={(err) => {
                 setNotice(null)
+                setErreur(err)
+              }}
+            />
+            <CancelButton
+              analyse={detail}
+              onSuccess={() => {
+                setErreur(null)
+                setNoticeCancel({ immediate: detail.status === 'pending' })
+                // Le statut devient « cancelled » : rafraîchir le détail.
+                detailQuery.refetch()
+              }}
+              onError={(err) => {
+                setNotice(null)
+                setNoticeCancel(false)
                 setErreur(err)
               }}
             />

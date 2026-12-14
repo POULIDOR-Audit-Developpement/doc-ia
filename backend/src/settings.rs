@@ -87,11 +87,12 @@ pub struct SettingDef {
     pub label: &'static str,
 }
 
-/// Les 15 clés pilotables (spec §5.2 — ordre = groupes UI : analyse,
-/// moteur LLM, extraction & OCR, rétention & limites).
+/// Les 16 clés pilotables (spec §5.2 + plan 2026-12-14 — ordre = groupes
+/// UI : analyse, moteur LLM, extraction & OCR, rétention & limites).
 pub const CATALOG: &[SettingDef] = &[
     SettingDef { key: "docia_max_concurrent_analyses", kind: SettingKind::Int, min: 1.0, max: 8.0, max_len: 0, label: "Analyses simultanées max" },
     SettingDef { key: "docia_worker_enabled", kind: SettingKind::Bool, min: 0.0, max: 0.0, max_len: 0, label: "Worker activé" },
+    SettingDef { key: "docia_analysis_budget_secs", kind: SettingKind::Int, min: 60.0, max: 1800.0, max_len: 0, label: "Budget d'analyse (s)" },
     SettingDef { key: "docia_model", kind: SettingKind::Str, min: 0.0, max: 0.0, max_len: 128, label: "Modèle Ollama actif" },
     SettingDef { key: "docia_temperature", kind: SettingKind::Float, min: 0.0, max: 1.0, max_len: 0, label: "Température LLM" },
     SettingDef { key: "docia_llm_timeout_secs", kind: SettingKind::Int, min: 10.0, max: 900.0, max_len: 0, label: "Timeout LLM (s)" },
@@ -117,6 +118,12 @@ pub const CATALOG: &[SettingDef] = &[
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuntimeSettings {
     pub docia_max_concurrent_analyses: usize,
+    /// Budget wall-clock d'UN passage du pipeline (extraction + LLM +
+    /// éventuel retry conditionnel timeout) — dépassé → `Fatal`
+    /// `budget_depasse` (plan 2026-12-14, design §C ; défaut 450 s :
+    /// l'arithmétique cold-start tient dedans, les extractions OCR
+    /// interminables sont coupées).
+    pub docia_analysis_budget_secs: u64,
     pub docia_result_retention_days: u64,
     pub docia_llm_timeout_secs: u64,
     pub docia_text_page_timeout_secs: u64,
@@ -148,6 +155,9 @@ impl RuntimeSettings {
     pub fn from_config(cfg: &Config) -> RuntimeSettings {
         RuntimeSettings {
             docia_max_concurrent_analyses: cfg.docia_max_concurrent_analyses,
+            // Clé nouvelle (plan 2026-12-14) : défaut codé, pas d'env —
+            // miroir des autres clés nouvelles (temperature, worker_enabled).
+            docia_analysis_budget_secs: 450,
             docia_result_retention_days: cfg.docia_result_retention_days,
             docia_llm_timeout_secs: cfg.docia_llm_timeout_secs,
             docia_text_page_timeout_secs: cfg.docia_text_page_timeout_secs,
@@ -170,6 +180,7 @@ impl RuntimeSettings {
         match key {
             "docia_max_concurrent_analyses" => Some(json!(self.docia_max_concurrent_analyses)),
             "docia_worker_enabled" => Some(json!(self.docia_worker_enabled)),
+            "docia_analysis_budget_secs" => Some(json!(self.docia_analysis_budget_secs)),
             "docia_model" => Some(json!(self.docia_model)),
             "docia_temperature" => Some(json!(self.docia_temperature)),
             "docia_llm_timeout_secs" => Some(json!(self.docia_llm_timeout_secs)),
@@ -197,6 +208,9 @@ impl RuntimeSettings {
                 self.docia_max_concurrent_analyses = norm.as_u64().unwrap_or(1) as usize
             }
             "docia_worker_enabled" => self.docia_worker_enabled = norm.as_bool().unwrap_or(true),
+            "docia_analysis_budget_secs" => {
+                self.docia_analysis_budget_secs = norm.as_u64().unwrap_or(450)
+            }
             "docia_model" => self.docia_model = norm.as_str().unwrap_or_default().to_string(),
             "docia_temperature" => self.docia_temperature = norm.as_f64().unwrap_or(0.1),
             "docia_llm_timeout_secs" => self.docia_llm_timeout_secs = norm.as_u64().unwrap_or(180),

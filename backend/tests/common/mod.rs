@@ -412,6 +412,7 @@ impl Processor for StubProcessor {
         _profile: &doc_ia::types::Profile,
         _temp_path: &std::path::Path,
         _settings: &doc_ia::settings::RuntimeSettings,
+        _cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<ProcessorOutput, doc_ia::worker::ProcessorError> {
         Ok(ProcessorOutput {
             result: AnalysisResult {

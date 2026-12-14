@@ -180,6 +180,7 @@ impl OllamaClient {
             "options": {"temperature": opts.temperature},
         });
         let http = reqwest::Client::builder()
+            .no_proxy() // trafic interne compose — JAMAIS de proxy d'env
             .timeout(Duration::from_secs(opts.timeout_secs))
             .build()
             .map_err(|err| OllamaError::Reseau(err.to_string()))?;
@@ -224,6 +225,7 @@ impl OllamaClient {
         const SONDAGE_TIMEOUT: Duration = Duration::from_secs(5);
         let url = format!("{}/api/ps", self.base_url.trim_end_matches('/'));
         let http = reqwest::Client::builder()
+            .no_proxy() // trafic interne compose — JAMAIS de proxy d'env
             .timeout(SONDAGE_TIMEOUT)
             .build()
             .map_err(|err| OllamaError::Reseau(err.to_string()))?;
@@ -256,6 +258,7 @@ impl OllamaClient {
         const SONDAGE_TIMEOUT: Duration = Duration::from_secs(5);
         let url = format!("{}/api/tags", self.base_url.trim_end_matches('/'));
         let http = reqwest::Client::builder()
+            .no_proxy() // trafic interne compose — JAMAIS de proxy d'env
             .timeout(SONDAGE_TIMEOUT)
             .build()
             .map_err(|err| OllamaError::Reseau(err.to_string()))?;
@@ -290,6 +293,25 @@ impl OllamaClient {
                 OllamaError::Reponse(format!("réponse sans tableau 'models' : {enveloppe}"))
             })
     }
+}
+
+/// Le modèle actif est-il dans la liste chargée (`/api/ps`) ? Ollama
+/// retourne des noms TAGGUÉS (`docia-llm:latest`) alors que le réglage
+/// actif est souvent sans tag (`docia-llm`, alias compose) — comparaison
+/// stricte OU sur la partie sans tag. Partagé : retry conditionnel
+/// timeout (processor.rs) et sonde du breaker (worker.rs), plan 2026-12-14.
+pub fn modele_present(loaded: &[LoadedModel], actif: &str) -> bool {
+    loaded
+        .iter()
+        .any(|m| m.name == actif || m.name.split(':').next() == Some(actif))
+}
+
+/// Variante noms simples (`/api/tags`, sonde du breaker — Task 6, plan
+/// 2026-12-14) : même règle de tag (`docia-llm` ≡ `docia-llm:latest`).
+pub fn nom_present(installed: &[String], actif: &str) -> bool {
+    installed
+        .iter()
+        .any(|n| n == actif || n.split(':').next() == Some(actif))
 }
 
 /// Parse la sortie LLM en [`AnalysisResult`] — parse GARDÉ : un JSON non
