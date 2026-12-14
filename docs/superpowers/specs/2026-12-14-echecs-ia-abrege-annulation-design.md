@@ -79,6 +79,8 @@ ex. match 4xx multimodal lignes 146-170, et à la conversion d'erreur LLM) :
 |---|---|---|
 | `OllamaError::Reseau` (injoignable) | **Fatal** | La sonde pré-vol (§B) vient de vérifier Ollama ; injoignable quelques secondes plus tard = panne → retenter à l'identique ne sert à rien |
 | `OllamaError::Statut(5xx)` | **Fatal** | Service surchargé/down ; 3 retries en 40 s aggravent la charge. Les jobs `pending` attendent via breaker |
+| `OllamaError::Statut(4xx)` hors chemin vision (ex. 404 `model not found`) | **Fatal** | Échec systématique (typiquement `docia_model` erroné — réglage swappable à chaud) ; le breaker « modèle absent » (§B) protège les jobs suivants |
+| Chemin vision 4xx | inchangé (fallback texte-solein existant) ; 4xx répété après fallback → **Fatal** | Comportement actuel préservé, puis sortie propre |
 | `OllamaError::Delai` (timeout) | **Retry conditionnel** (voir ci-dessous) | Protège le cold start |
 | Extraction, disk, panic, JSON illisible (`Reponse`) | `Other` (retryable, ×3 max comme aujourd'hui) | Incidents potentiellement transitoires |
 
@@ -102,6 +104,12 @@ cas non-retryable, mais il aboutit à `cancelled`, pas à `error`.
 
 - Sonde existante réutilisée : `list_models` (GET `/api/tags`, timeout 5 s,
   `ollama.rs:256`).
+- **Critère d'ouverture** (décision, cf. retour builder) : la sonde vérifie
+  **(a)** la joignabilité d'Ollama **et (b)** la présence du modèle actif
+  (`docia_model` ∈ liste installée). Modèle absent → breaker ouvert avec
+  raison `modele_absent` : les jobs restent `pending` (aucune analyse erronée
+  par une faute de frappe sur le réglage ; reprise dès correction dans
+  Réglages).
 - **Où** : en tête de `run_once` (worker.rs:218), avant le claim. Sonde KO →
   le tick ne claim **pas** (jobs restent `pending`, `attempts` intactes) ; log
   warn + compteur.
@@ -111,21 +119,28 @@ cas non-retryable, mais il aboutit à `cancelled`, pas à `error`.
   marteau sur un service mort) ; sonde OK → breaker fermé, reprise immédiate.
 - `docia_worker_enabled=false` reste prioritaire (pause existante inchangée).
 - **Exposition** : `/api/v1/admin/engine` enrichi (`ollama_breaker_open`,
-  `ollama_last_probe_at`) → affiché dans l'onglet Moteur (badge « Ollama :
-  injoignable — analyses en attente »).
+  `ollama_breaker_reason` (`panne` | `modele_absent`), `ollama_last_probe_at`)
+  → affiché dans l'onglet Moteur (badge « Ollama : injoignable — analyses en
+  attente » / « modèle absent — analyses en attente »).
 - Tous les jobs passent par le LLM (TextV1) → breaker global correct.
 
 ### C. Budget global par analyse
 
 - Nouveau réglage runtime **`docia_analysis_budget_secs`** (Int, min 60, max
-  1800, défaut **360**) — `SettingDef` dans `settings.rs::CATALOG` + champ
+  1800, défaut **450**) — `SettingDef` dans `settings.rs::CATALOG` + champ
   `RuntimeSettings` + branches get/set (hot-reload comme les autres).
 - **Implémentation** : dans `process_job` (worker.rs:345), envelopper l'appel
   processeur : `tokio::time::timeout(budget, catch_unwind(...))`. Elapsed →
   `Fatal("budget d'analyse dépassé (Xs)")`.
-- Le budget couvre **un passage complet** du pipeline (extraction + LLM), pas
-  les backoffs (inter-tentatives). Défaut 360 s > pire passage nominal
-  (~215 s) mais coupe une extraction OCR de 10 min.
+- Le budget couvre **un passage complet** du pipeline (extraction + LLM +
+  éventuel retry conditionnel timeout), pas les backoffs (inter-tentatives).
+- **Arithmétique du défaut 450 s** (résolution du conflit relevé au builder
+  check) : extraction ~30 s + 1ᵉʳ appel timeout 180 s + sonde 5 s + retry
+  chaud ≈ jusqu'à ~235 s d'inférence → le chemin cold-start protégé (§A,
+  anti-goal) tient dans 450 s. Pas de mécanisme de ré-armement du timer
+  (machinerie superflue) ; risque résiduel assumé : inférence chaude > 235 s
+  sur document géant → coupure, contournable à chaud via le réglage
+  (plage 60–1800). Les extractions OCR géantes restent bornées : c'est G3.
 - Nota : `tokio::select!` d'annulation (§D) vit **dans** ce budget.
 
 ### D. Annulation utilisateur
@@ -165,7 +180,12 @@ builder, trait restant dyn-compatible) :
 (identique aux autres états terminaux), retrait du token du registre.
 Ni retry ni incrément d'attempts.
 
-**Route `POST /api/v1/analyses/{id}/cancel`** (admin.rs) :
+**Route `POST /api/v1/analyses/{id}/cancel`** (admin.rs) — **console-only**
+(`require_role` ADMIN ; décision produit : l'annulation est un acte
+utilisateur console, PAS d'ajout au routeur composite M2M ni de nouvelle
+capabilité dans `m2m_share.yaml`. Seule la description du GET partagé, qui
+énumère les statuts, y est complétée avec `cancelled`) :
+
 | État analyse | Action | Réponse |
 |---|---|---|
 | `pending` (job pas encore claimé) | DELETE job + UPDATE `cancelled` + purge | 200 |
@@ -178,6 +198,16 @@ Ni retry ni incrément d'attempts.
 - **Reprocess** (admin.rs:207-226) inchangé : 409 sur `running` toujours valable
   (on annule puis on reprocess, pas l'inverse) ; refus sur `cancelled` (source
   purgée) via le chemin existant des états terminaux.
+
+**Agrégats et rétention** (`cancelled` est un état terminal à part entière ;
+décision, cf. retour builder) :
+- `sweep_retention` (worker.rs:565, critère codé en dur
+  `status IN ('done','error','skipped')`) → **`cancelled` ajouté** : les
+  analyses annulées suivent la même politique de rétention que les autres
+  terminales (pas d'accumulation permanente en base).
+- `admin_stats` : « terminales » = done + skipped + error + **cancelled** ;
+  `cancelled` n'est **pas** une erreur → hors numérateur du `error_rate`
+  (dénominateur = terminales).
 
 **Frontend** (conventions template, TanStack Query) :
 - `STATUT_LABELS` + badges : `cancelled: 'Annulée'` — `AnalysesTab.jsx:21-27`,
@@ -197,9 +227,12 @@ Ni retry ni incrément d'attempts.
   `persist_cancelled` ; contrainte migration (status `cancelled` accepté).
 - **Intégration Rust** (tests/ existants, mock `Processor` implémentant le trait,
   pattern `test_admin_api.rs`) : Fatal → `error` immédiat (attempts=1, pas de
-  re-queue) ; budget dépassé → `error` ; cancel `pending` → `cancelled` + job
-  supprimé ; cancel `running` (mock qui attend le token) → `cancelled` + purge ;
-  cancel sur terminal → 409 ; breaker ouvert → aucun claim.
+  re-queue), y compris 404 `model not found` ; budget dépassé → `error` ;
+  timeout + modèle chargé → retry une seule fois (pas deux) ; cancel `pending`
+  → `cancelled` + job supprimé ; cancel `running` (mock qui attend le token)
+  → `cancelled` + purge ; cancel sur terminal → 409 ; breaker ouvert (panne ET
+  modèle absent) → aucun claim ; sweep_retention purge `cancelled` ;
+  `admin_stats` compte `cancelled` en terminales hors erreur.
 - **Frontend** : cycle `verify-feature` de l'app (make test-docker / health /
   restart-api) + parcours manuel : bouton Annuler visible sur pending/running,
   badge Annulée, chips de compteurs.
@@ -216,10 +249,13 @@ Ni retry ni incrément d'attempts.
 
 ## Laissé au builder
 
-- Noms exacts des contraintes en base (à constater dans migration 100) et
-  fichiers de migration/revert selon la convention du template.
+- Fichiers de migration/revert selon la convention du template (les contraintes
+  CHECK inline de la migration 100 sont auto-nommées `analyses_status_check` /
+  `jobs_state_check` — le SQL du design fonctionne tel quel).
 - Forme du passage du token (`Processor` trait param vs struct d'input) et du
   portage de la raison `Fatal` (string stable type `timeout_llm`).
 - Paramètres fins du throttle breaker ; champs exacts `/admin/engine`.
 - Tone/étiquette exacte du badge `cancelled` dans le design system existant.
 - Ordre des commits (hygiène git-test-hygiene : atomiques par intention).
+- Précision : `ReprocessButton` est exporté depuis `AnalysesTab.jsx` (pas un
+  fichier dédié) — `CancelButton` suivra la même convention d'export.
