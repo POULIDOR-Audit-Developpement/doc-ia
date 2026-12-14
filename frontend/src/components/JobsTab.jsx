@@ -17,6 +17,7 @@ const ETATS = {
   running: { label: 'En cours', variante: 'docia-badge-running' },
   done: { label: 'Terminé', variante: 'docia-badge-done' },
   error: { label: 'Erreur', variante: 'docia-badge-error' },
+  cancelled: { label: 'Annulé', variante: 'docia-badge-cancelled' },
 }
 
 export default function JobsTab() {

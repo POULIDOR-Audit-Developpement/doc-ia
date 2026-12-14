@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Eye, RefreshCw } from 'lucide-react'
+import { Ban, Eye, RefreshCw } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatDateTime, formatDuration } from '../lib/format.js'
 import AnalyseDrawer from './AnalyseDrawer.jsx'
@@ -24,6 +24,7 @@ const STATUT_LABELS = {
   done: 'Terminée',
   skipped: 'Ignorée',
   error: 'Erreur',
+  cancelled: 'Annulée',
 }
 
 // Tooltips reprocess — un seul cas actif, chaque désactivation EXPLIQUÉE
@@ -39,8 +40,7 @@ const TITLE_TERMINAL =
 // « le résultat courant sera écrasé ». Les erreurs (409…) remontent au parent
 // via onError → hub-alert danger.
 // ---------------------------------------------------------------------------
-export function ReprocessButton({ analyse, onSuccess, onError }) {
-  const [confirme, setConfirme] = useState(false)
+export function ReprocessButton({ analyse, onSuccess, onError }) {  const [confirme, setConfirme] = useState(false)
   const reprocess = useApiMutation({
     endpoint: ({ id }) => `/api/v1/analyses/${id}/reprocess`,
     method: 'POST',
@@ -120,6 +120,107 @@ export function ReprocessButton({ analyse, onSuccess, onError }) {
 }
 
 // ---------------------------------------------------------------------------
+// Cancel (Task 8, plan 2026-12-14) — bouton partagé table + drawer (export :
+// AnalyseDrawer l'importe, miroir ReprocessButton). Actif pour `pending`
+// (annulation immédiate : job supprimé, source purgée) et `running`
+// (confirmation en DEUX temps : l'analyse en cours sera interrompue — le
+// serveur signale le token, convergence « Annulée » par le worker). Les
+// états terminaux sont désactivés avec explication (« déjà terminée » —
+// 409 deja_terminee côté serveur). Erreurs → onError du parent.
+// ---------------------------------------------------------------------------
+export function CancelButton({ analyse, onSuccess, onError }) {
+  const [confirme, setConfirme] = useState(false)
+  const cancel = useApiMutation({
+    endpoint: ({ id }) => `/api/v1/analyses/${id}/cancel`,
+    method: 'POST',
+    // Invalidation par PRÉFIXE (miroir reprocess) : liste + détail + file
+    // + compteurs (l'annulée compte dans les chips).
+    invalidateKeys: [['admin', 'analyses'], ['admin', 'jobs'], ['admin', 'stats']],
+    mutationOptions: {
+      onSuccess: (data, payload) => {
+        setConfirme(false)
+        onSuccess?.(payload.id)
+      },
+      onError: (err) => {
+        setConfirme(false)
+        onError?.(err)
+      },
+    },
+  })
+
+  // Cas inactif : états terminaux — disabled + title explicite (pas
+  // d'alert(), l'admin sait POURQUOI il ne peut pas cliquer).
+  if (analyse.status !== 'pending' && analyse.status !== 'running') {
+    return (
+      <button
+        type="button"
+        className="hub-button hub-button-secondary hub-button--sm"
+        disabled
+        title="Analyse déjà terminée — rien à annuler"
+      >
+        <Ban className="hub-icon" size={14} /> Annuler
+      </button>
+    )
+  }
+
+  // running : confirmation inline DEUX temps (irréversible — la source
+  // sera purgée, pas de reprocess d'une annulée).
+  if (confirme) {
+    return (
+      <span
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 'var(--hub-space-2)',
+          flexWrap: 'wrap',
+        }}
+      >
+        <span style={{ fontSize: '0.78rem', color: 'var(--hub-color-warning)' }}>
+          Confirmer — l&apos;analyse en cours sera interrompue
+        </span>
+        <button
+          type="button"
+          className="hub-button hub-button--sm"
+          disabled={cancel.isPending}
+          onClick={() => cancel.mutate({ id: analyse.id })}
+        >
+          {cancel.isPending ? 'Envoi…' : 'Confirmer'}
+        </button>
+        <button
+          type="button"
+          className="hub-button hub-button-secondary hub-button--sm"
+          disabled={cancel.isPending}
+          onClick={() => setConfirme(false)}
+        >
+          Retour
+        </button>
+      </span>
+    )
+  }
+
+  return (
+    <button
+      type="button"
+      className="hub-button hub-button-secondary hub-button--sm"
+      disabled={cancel.isPending}
+      onClick={() => {
+        // pending : annulation directe (rien à perdre — job pas encore
+        // claimé) ; running : passage par la confirmation.
+        if (analyse.status === 'running') setConfirme(true)
+        else cancel.mutate({ id: analyse.id })
+      }}
+      title={
+        analyse.status === 'running'
+          ? 'Interrompt le traitement en vol et annule l\u2019analyse'
+          : 'Supprime le job en attente et annule l\u2019analyse'
+      }
+    >
+      <Ban className="hub-icon" size={14} /> Annuler
+    </button>
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Chips comptes par statut (query stats) — chaque chip est un filtre
 // actif/inactif (clic = bascule). Le compteur vient de /admin/stats,
 // jamais de la page courante (il resterait juste sous les filtres).
@@ -185,6 +286,7 @@ export default function AnalysesTab() {
   const [offset, setOffset] = useState(0)
   const [drawerId, setDrawerId] = useState(null)
   const [notice, setNotice] = useState(null) // id du dernier reprocess réussi
+  const [noticeCancel, setNoticeCancel] = useState(null) // { id, immediate } — dernière annulation
   const [erreur, setErreur] = useState(null)
 
   // Recherche par préfixe d'id — debounce simple (400 ms) : on ne frappe pas
@@ -252,10 +354,16 @@ export default function AnalysesTab() {
           Analyse {notice.slice(0, 8)} re-soumise — le résultat courant a été écrasé.
         </div>
       )}
+      {noticeCancel && (
+        <div className="hub-alert hub-alert-success" role="status">
+          {`Annulation prise en compte — l'analyse ${noticeCancel.id.slice(0, 8)} converge « Annulée ».`}
+        </div>
+      )}
       {erreur && (
         <div className="hub-alert hub-alert-danger" role="alert">
-          Reprocess impossible ({erreur.message}). Si l&apos;analyse vient de
-          démarrer, attendez la fin — le serveur refuse le reprocess en course (409).
+          Opération impossible ({erreur.message}). Si l&apos;analyse vient de
+          démarrer ou vient de finir, attendez la fin — le serveur refuse
+          reprocess et cancel en course (409).
         </div>
       )}
       {analysesQuery.error && (
@@ -345,6 +453,18 @@ export default function AnalysesTab() {
                         }}
                         onError={(err) => {
                           setNotice(null)
+                          setErreur(err)
+                        }}
+                      />
+                      <CancelButton
+                        analyse={analyse}
+                        onSuccess={(id) => {
+                          setErreur(null)
+                          setNoticeCancel({ id })
+                        }}
+                        onError={(err) => {
+                          setNotice(null)
+                          setNoticeCancel(null)
                           setErreur(err)
                         }}
                       />
