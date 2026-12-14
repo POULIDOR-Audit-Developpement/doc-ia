@@ -141,6 +141,33 @@ fn set_json_valide_et_ne_mute_pas_sur_refus() {
     assert!(settings.get_json("cle_inconnue").is_none());
 }
 
+/// Task 2 (plan 2026-12-14) — budget wall-clock par passage d'analyse :
+/// défaut 450 s (l'arithmétique cold-start du design §C tient dans 450 s),
+/// plage runtime 60–1800, hot-reload comme les autres clés.
+#[test]
+fn budget_analyse_defaut_et_plage() {
+    let mut settings = RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new()));
+    // Défaut littéral 450 (aucune env correspondante — miroir temperature).
+    assert_eq!(settings.get_json("docia_analysis_budget_secs"), Some(json!(450)));
+    // Dans la plage : mutation + relecture.
+    settings
+        .set_json("docia_analysis_budget_secs", &json!(300))
+        .expect("300 dans la plage 60–1800");
+    assert_eq!(settings.get_json("docia_analysis_budget_secs"), Some(json!(300)));
+    // Bornes acceptées.
+    assert!(settings.set_json("docia_analysis_budget_secs", &json!(60)).is_ok());
+    assert!(settings.set_json("docia_analysis_budget_secs", &json!(1800)).is_ok());
+    // Hors plage → refus sans mutation.
+    assert!(settings.set_json("docia_analysis_budget_secs", &json!(59)).is_err());
+    assert!(settings.set_json("docia_analysis_budget_secs", &json!(1801)).is_err());
+    assert!(settings.set_json("docia_analysis_budget_secs", &json!("six")).is_err());
+    assert_eq!(
+        settings.get_json("docia_analysis_budget_secs"),
+        Some(json!(1800)),
+        "refus = aucune mutation"
+    );
+}
+
 #[test]
 fn build_prompt_rend_le_template_et_la_taxonomie() {
     let settings = RuntimeSettings::from_config(&Config::from_map(&BTreeMap::new()));
