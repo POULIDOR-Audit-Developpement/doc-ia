@@ -1020,3 +1020,77 @@ async fn erreurs_console_portent_detail_pour_le_socle() {
     assert!(detail.contains("docia_temperature") && detail.contains("hors plage"), "{detail}");
     common::teardown_db(&bench.db_name).await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 6 (plan 2026-12-14) — `cancelled` dans les agrégats + breaker moteur.
+// ---------------------------------------------------------------------------
+
+/// `cancelled` est un état TERMINAL non-erreur : il apparaît dans counts,
+/// il compte dans les terminales (dénominateur error_rate) mais PAS dans
+/// le numérateur d'erreur — une annulation ne dégrade pas le taux.
+#[tokio::test]
+async fn stats_compte_cancelled_hors_erreur() {
+    let Some(bench) = bench_api(&[], Arc::new(StubProcessor)).await else { return };
+    let (_, _, _) = amorce_diagnostics(&bench).await; // 1 done + 1 error + 1 skipped
+    // Annulée échue : insérée telle quelle (le worker la pose, Task 4).
+    sqlx::query(
+        "INSERT INTO analyses (id, status, profile, finished_at) \
+         VALUES ('a-cnl', 'cancelled', $1::jsonb, NOW())",
+    )
+    .bind(json!({"categories": [], "fields": []}))
+    .execute(&bench.pool)
+    .await
+    .expect("INSERT annulée");
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+
+    let req = request("GET", "/api/v1/admin/stats", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["counts"]["cancelled"], 1, "l'annulée est comptée");
+    let d = body["counts"]["done"].as_i64().unwrap();
+    let s = body["counts"]["skipped"].as_i64().unwrap();
+    let e = body["counts"]["error"].as_i64().unwrap();
+    let c = body["counts"]["cancelled"].as_i64().unwrap();
+    let taux = body["error_rate"].as_f64().unwrap();
+    assert!(
+        (taux - (e as f64) / ((d + s + e + c) as f64)).abs() < 1e-9,
+        "error_rate = erreur / terminales INCLuant les annulées : {taux}"
+    );
+    // Annulée ≠ erreur : 1 error / 4 terminales, pas 1/3.
+    assert!((taux - 0.25).abs() < 1e-9, "taux attendu 0.25 : {taux}");
+    common::teardown_db(&bench.db_name).await;
+}
+
+/// L'état du breaker est exposé au Moteur (console) : ouvert + raison —
+/// l'admin voit POURQUOI les analyses attendent sans consulter les logs.
+#[tokio::test]
+async fn engine_expose_le_breaker_ouvert() {
+    let Some(bench) = bench_api(&[("DOCIA_OLLAMA_URL", "http://127.0.0.1:1")], Arc::new(StubProcessor))
+        .await
+    else {
+        return;
+    };
+    // Ouverture manuelle (le worker la fait sur Fatal, Task 4).
+    bench.state.ollama_breaker.ouvrir("panne");
+
+    let admin = common::token_for(&bench.key, "admin-console", "admin");
+    let req = request("GET", "/api/v1/admin/engine", Some(&admin), None);
+    let (status, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "body : {body}");
+    assert_eq!(body["ollama_breaker_open"], true);
+    assert_eq!(body["ollama_breaker_reason"], "panne");
+
+    // Raison « modele_absent » traversée telle quelle.
+    bench.state.ollama_breaker.ouvrir("modele_absent");
+    let req = request("GET", "/api/v1/admin/engine", Some(&admin), None);
+    let (_, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(body["ollama_breaker_reason"], "modele_absent");
+
+    // Fermé → false + raison nulle.
+    bench.state.ollama_breaker.fermer();
+    let req = request("GET", "/api/v1/admin/engine", Some(&admin), None);
+    let (_, body) = serve(bench.router.clone(), req).await;
+    assert_eq!(body["ollama_breaker_open"], false);
+    assert!(body["ollama_breaker_reason"].is_null());
+    common::teardown_db(&bench.db_name).await;
+}

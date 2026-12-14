@@ -50,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::extraction::truncate_text;
+use crate::ollama::OllamaClient;
 use crate::settings::RuntimeSettings;
 use crate::state::AppState;
 use crate::types::{AnalysisResult, Profile};
@@ -258,11 +259,55 @@ pub async fn run_once(state: &Arc<AppState>, processor: Arc<dyn Processor>) -> b
     if !settings.docia_worker_enabled {
         return false;
     }
+    // Circuit breaker (Task 6, plan 2026-12-14 — failure-driven : le
+    // breaker ne s'ouvre QUE sur un échec IA observé, cf. raison_breaker).
+    // Ouvert → sonde courte throttlée 10 s ; KO → ce tick ne claim PAS :
+    // les jobs restent `pending`, tentatives intactes, reprise automatique.
+    if state.ollama_breaker.est_ouvert() && !sonde_ollama(state, &settings).await {
+        return false;
+    }
     let Some((job_id, analysis_id, attempts)) = claim_job(state).await else {
         return false;
     };
     process_job(state, processor, &job_id, &analysis_id, attempts, &settings).await;
     true
+}
+
+/// Sonde Ollama du breaker (Task 6, plan 2026-12-14) : GET `/api/tags`
+/// (5 s). KO → breaker maintenu ouvert (« panne ») ; modèle actif absent
+/// → « modele_absent » (faute de frappe sur le réglage — les jobs
+/// attendent la correction, aucune analyse erronée) ; OK + modèle présent
+/// → breaker refermé, reprise immédiate. `false` = ne pas claim ce tick.
+async fn sonde_ollama(state: &Arc<AppState>, settings: &RuntimeSettings) -> bool {
+    if !state.ollama_breaker.sonde_autorisee() {
+        return false;
+    }
+    state.ollama_breaker.noter_sonde();
+    let client = OllamaClient::from_cfg(&state.cfg);
+    match client.list_models().await {
+        Err(err) => {
+            warn!("🔌 Breaker Ollama : sonde KO (panne) : {err}");
+            state.ollama_breaker.ouvrir("panne");
+            false
+        }
+        Ok(installed) => {
+            if crate::ollama::nom_present(&installed, &settings.docia_model) {
+                info!(
+                    "🔌 Breaker Ollama refermé : service de retour (modèle actif présent)"
+                );
+                state.ollama_breaker.fermer();
+                true
+            } else {
+                warn!(
+                    "🔌 Breaker Ollama : modèle actif « {} » absent d'Ollama — \
+                     analyses en attente de correction du réglage",
+                    settings.docia_model
+                );
+                state.ollama_breaker.ouvrir("modele_absent");
+                false
+            }
+        }
+    }
 }
 
 /// Claim EXCLUSIF d'UN job claimable — SQL canonique du plan :

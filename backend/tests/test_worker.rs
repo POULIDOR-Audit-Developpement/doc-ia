@@ -123,6 +123,12 @@ struct Bench {
 /// l'état est un stub, `run_once` reçoit le sien explicitement). `None` →
 /// skip.
 async fn bench() -> Option<Bench> {
+    bench_with(&[]).await
+}
+
+/// Variante avec env DOCIA additionnelles (Task 6 : DOCIA_OLLAMA_URL
+/// pointé sur un port fermé pour les tests de breaker).
+async fn bench_with(extras: &[(&str, &str)]) -> Option<Bench> {
     let Some(db) = setup_test_db().await else { return None };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
@@ -131,12 +137,17 @@ async fn bench() -> Option<Bench> {
         pool.clone(),
     );
     let stub = Arc::new(StubProcessor { mode: StubMode::Succes }) as Arc<dyn Processor>;
-    let state = AppState::new(socle, Arc::new(Config::from_map(&map(&[]))), stub);
+    let state = AppState::new(socle, Arc::new(Config::from_map(&map(extras))), stub);
     Some(Bench {
         pool,
         state,
         db_name: db.name,
     })
+}
+
+/// Bench avec Ollama injoignable déterministe (Task 6).
+async fn bench_ollama(url: &str) -> Option<Bench> {
+    bench_with(&[("DOCIA_OLLAMA_URL", url)]).await
 }
 
 /// Profil JSON stocké en base (forme `type` renommée, cf. FieldSpec Task 2).
@@ -786,5 +797,104 @@ async fn budget_depasse_converge_error_sans_breaker() {
         !bench.state.ollama_breaker.est_ouvert(),
         "budget dépassé ≠ panne IA : breaker fermé"
     );
+    teardown_db(&bench.db_name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 6 (plan 2026-12-14) — circuit breaker failure-driven dans run_once.
+// ---------------------------------------------------------------------------
+
+/// Breaker ouvert + Ollama injoignable : AUCUN claim (le job reste
+/// `pending`, tentatives intactes) ; sonde throttlée qui échoue maintient
+/// l'ouverture ; breaker refermé → reprise normale immédiate.
+#[tokio::test]
+async fn breaker_ouvert_bloque_le_claim_puis_sonde_ferme() {
+    let Some(bench) = bench_ollama("http://127.0.0.1:1").await else { return };
+    insert_analysis(&bench.pool, "a-brk").await;
+    insert_job(&bench.pool, "j-brk", "a-brk").await;
+    backdate_job(&bench.pool, "j-brk").await;
+    register_source(&bench.state, "a-brk");
+
+    // Ouverture manuelle (simule un Fatal réseau précédent).
+    bench.state.ollama_breaker.ouvrir("panne");
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Succes,
+        }),
+    )
+    .await;
+    assert!(!traite, "breaker ouvert + sonde KO : aucun claim");
+    let (state, attempts, _) = job_row(&bench.pool, "j-brk").await;
+    assert_eq!(state, "pending", "le job ATTEND, il n'est pas brûlé");
+    assert_eq!(attempts, 0, "tentatives intactes pendant la panne");
+    assert_eq!(bench.state.ollama_breaker.raison(), Some("panne"));
+
+    // Sonde throttlée : un tick immédiat ne re-sonde pas (dernière sonde
+    // à l'instant) — toujours false, toujours pas de claim.
+    let re = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Succes,
+        }),
+    )
+    .await;
+    assert!(!re, "throttle : pas de 2ᵉ sonde avant 10 s");
+
+    // Sonde qui réussit → breaker refermé → reprise normale.
+    bench.state.ollama_breaker.fermer();
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Succes,
+        }),
+    )
+    .await;
+    assert!(traite, "breaker fermé : le job est traité normalement");
+    let (state, _, _) = job_row(&bench.pool, "j-brk").await;
+    assert_eq!(state, "done");
+    teardown_db(&bench.db_name).await;
+}
+
+/// Le Fatal RÉSEAU observé ouvre le breaker : la 1ʳᵉ analyse d'une panne
+/// converge `error` vite (design §A), la FILE reste protégée (2ᵉ analyse
+/// jamais claimée tant que la sonde échoue).
+#[tokio::test]
+async fn fatal_reseau_ouvre_le_breaker_et_protege_la_file() {
+    let Some(bench) = bench_ollama("http://127.0.0.1:1").await else { return };
+    insert_analysis(&bench.pool, "a-p1").await;
+    insert_job(&bench.pool, "j-p1", "a-p1").await;
+    backdate_job(&bench.pool, "j-p1").await;
+    register_source(&bench.state, "a-p1");
+    insert_analysis(&bench.pool, "a-p2").await;
+    insert_job(&bench.pool, "j-p2", "a-p2").await;
+    backdate_job(&bench.pool, "j-p2").await;
+    register_source(&bench.state, "a-p2");
+
+    // 1ʳᵉ analyse : Fatal réseau → error immédiat + breaker ouvert.
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Fatal("ollama_injoignable : connexion refusée (stub)".into()),
+        }),
+    )
+    .await;
+    assert!(traite);
+    let (status, _, _, _) = analysis_row(&bench.pool, "a-p1").await;
+    assert_eq!(status, "error", "la 1ʳᵉ analyse converge error vite");
+    assert!(bench.state.ollama_breaker.est_ouvert(), "Fatal réseau → breaker");
+
+    // 2ᵉ tick : breaker ouvert + sonde KO → la file n'est PAS brûlée.
+    let traite = run_once(
+        &bench.state,
+        Arc::new(StubProcessor {
+            mode: StubMode::Succes,
+        }),
+    )
+    .await;
+    assert!(!traite, "breaker ouvert : aucun claim tant que la sonde échoue");
+    let (state, attempts, _) = job_row(&bench.pool, "j-p2").await;
+    assert_eq!(state, "pending", "la file attend la reprise du service");
+    assert_eq!(attempts, 0);
     teardown_db(&bench.db_name).await;
 }

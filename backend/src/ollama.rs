@@ -306,6 +306,14 @@ pub fn modele_present(loaded: &[LoadedModel], actif: &str) -> bool {
         .any(|m| m.name == actif || m.name.split(':').next() == Some(actif))
 }
 
+/// Variante noms simples (`/api/tags`, sonde du breaker — Task 6, plan
+/// 2026-12-14) : même règle de tag (`docia-llm` ≡ `docia-llm:latest`).
+pub fn nom_present(installed: &[String], actif: &str) -> bool {
+    installed
+        .iter()
+        .any(|n| n == actif || n.split(':').next() == Some(actif))
+}
+
 /// Parse la sortie LLM en [`AnalysisResult`] — parse GARDÉ : un JSON non/// conforme au schéma attendu ne casse rien (`unwrap_or_default`, résultat
 /// vide = aucune proposition) et le résultat passe systématiquement dans
 /// la garde anti-hallucination (`sanitize_result`) : codes hors liste

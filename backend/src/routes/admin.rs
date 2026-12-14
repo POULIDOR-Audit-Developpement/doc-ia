@@ -442,16 +442,14 @@ async fn admin_jobs(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Res
 /// (erreur / terminales), profondeur de file, rétention active (snapshot).
 async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
     let _ = guard;
-    let row = sqlx::query_as::<
-        _,
-        (i64, i64, i64, i64, i64, i64, i64, i64, Option<f64>),
-    >(
+    let row = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64, i64, i64, i64, Option<f64>)>(
         "SELECT \
          COUNT(*) FILTER (WHERE status = 'pending'), \
          COUNT(*) FILTER (WHERE status = 'running'), \
          COUNT(*) FILTER (WHERE status = 'done'), \
          COUNT(*) FILTER (WHERE status = 'skipped'), \
          COUNT(*) FILTER (WHERE status = 'error'), \
+         COUNT(*) FILTER (WHERE status = 'cancelled'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'done'), \
          COUNT(*) FILTER (WHERE created_at >= NOW() - interval '24 hours' AND status = 'error'), \
@@ -461,7 +459,7 @@ async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
     )
     .fetch_one(state.pool())
     .await;
-    let (p, r, d, s, e, h24_total, h24_done, h24_error, avg) = match row {
+    let (p, r, d, s, e, c, h24_total, h24_done, h24_error, avg) = match row {
         Ok(row) => row,
         Err(err) => {
             error!("❌ Stats admin : {err}");
@@ -486,14 +484,17 @@ async fn admin_stats(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
             );
         }
     };
-    let terminales = d + s + e;
+    // Task 6 (plan 2026-12-14) : `cancelled` = terminal NON-erreur —
+    // au dénominateur, jamais au numérateur (une annulation ne dégrade
+    // pas le taux d'erreur).
+    let terminales = d + s + e + c;
     let error_rate = if terminales > 0 {
         e as f64 / terminales as f64
     } else {
         0.0
     };
     Json(json!({
-        "counts": {"pending": p, "running": r, "done": d, "skipped": s, "error": e},
+        "counts": {"pending": p, "running": r, "done": d, "skipped": s, "error": e, "cancelled": c},
         "last_24h": {"total": h24_total, "done": h24_done, "error": h24_error},
         "avg_duration_secs": avg.unwrap_or(0.0),
         "error_rate": error_rate,
@@ -764,6 +765,11 @@ async fn admin_engine(State(state): State<Arc<AppState>>, guard: RoleGuard) -> R
         "loaded": loaded,
         "ollama_ok": ollama_ok,
         "worker_enabled": snapshot.docia_worker_enabled,
+        // Task 6 (plan 2026-12-14) : état du circuit breaker Ollama —
+        // l'admin voit POURQUOI les analyses attendent (panne ou modèle
+        // absent), sans consulter les logs.
+        "ollama_breaker_open": state.ollama_breaker.est_ouvert(),
+        "ollama_breaker_reason": state.ollama_breaker.raison(),
     }))
     .into_response()
 }
