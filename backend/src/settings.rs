@@ -87,12 +87,14 @@ pub struct SettingDef {
     pub label: &'static str,
 }
 
-/// Les 16 clés pilotables (spec §5.2 + plan 2026-12-14 — ordre = groupes
+/// Les 18 clés pilotables (spec §5.2 + plans 2026-12-14 — ordre = groupes
 /// UI : analyse, moteur LLM, extraction & OCR, rétention & limites).
 pub const CATALOG: &[SettingDef] = &[
     SettingDef { key: "docia_max_concurrent_analyses", kind: SettingKind::Int, min: 1.0, max: 8.0, max_len: 0, label: "Analyses simultanées max" },
     SettingDef { key: "docia_worker_enabled", kind: SettingKind::Bool, min: 0.0, max: 0.0, max_len: 0, label: "Worker activé" },
     SettingDef { key: "docia_analysis_budget_secs", kind: SettingKind::Int, min: 60.0, max: 1800.0, max_len: 0, label: "Budget d'analyse (s)" },
+    SettingDef { key: "docia_prompt_max_chars", kind: SettingKind::Int, min: 1000.0, max: 200000.0, max_len: 0, label: "Texte max envoyé au LLM (caractères)" },
+    SettingDef { key: "docia_llm_num_ctx", kind: SettingKind::Int, min: 512.0, max: 32768.0, max_len: 0, label: "Fenêtre de contexte LLM (num_ctx)" },
     SettingDef { key: "docia_model", kind: SettingKind::Str, min: 0.0, max: 0.0, max_len: 128, label: "Modèle Ollama actif" },
     SettingDef { key: "docia_temperature", kind: SettingKind::Float, min: 0.0, max: 1.0, max_len: 0, label: "Température LLM" },
     SettingDef { key: "docia_llm_timeout_secs", kind: SettingKind::Int, min: 10.0, max: 900.0, max_len: 0, label: "Timeout LLM (s)" },
@@ -124,6 +126,13 @@ pub struct RuntimeSettings {
     /// l'arithmétique cold-start tient dedans, les extractions OCR
     /// interminables sont coupées).
     pub docia_analysis_budget_secs: u64,
+    /// Cap du texte envoyé au LLM (fix 0.8.1) : au-delà, le texte est
+    /// tronqué pour le PROMPT seul (le texte persisté reste complet) —
+    /// sans cap, la sortie JSON du modèle est tronquée sur les gros docs.
+    pub docia_prompt_max_chars: usize,
+    /// `num_ctx` Ollama : calé AU-DESSUS du cap prompt (24k chars ≈ 6-7k
+    /// tokens + système + image vision « rentrent » dans 16384).
+    pub docia_llm_num_ctx: u32,
     pub docia_result_retention_days: u64,
     pub docia_llm_timeout_secs: u64,
     pub docia_text_page_timeout_secs: u64,
@@ -158,6 +167,8 @@ impl RuntimeSettings {
             // Clé nouvelle (plan 2026-12-14) : défaut codé, pas d'env —
             // miroir des autres clés nouvelles (temperature, worker_enabled).
             docia_analysis_budget_secs: 450,
+            docia_prompt_max_chars: 24_000,
+            docia_llm_num_ctx: 16_384,
             docia_result_retention_days: cfg.docia_result_retention_days,
             docia_llm_timeout_secs: cfg.docia_llm_timeout_secs,
             docia_text_page_timeout_secs: cfg.docia_text_page_timeout_secs,
@@ -181,6 +192,8 @@ impl RuntimeSettings {
             "docia_max_concurrent_analyses" => Some(json!(self.docia_max_concurrent_analyses)),
             "docia_worker_enabled" => Some(json!(self.docia_worker_enabled)),
             "docia_analysis_budget_secs" => Some(json!(self.docia_analysis_budget_secs)),
+            "docia_prompt_max_chars" => Some(json!(self.docia_prompt_max_chars)),
+            "docia_llm_num_ctx" => Some(json!(self.docia_llm_num_ctx)),
             "docia_model" => Some(json!(self.docia_model)),
             "docia_temperature" => Some(json!(self.docia_temperature)),
             "docia_llm_timeout_secs" => Some(json!(self.docia_llm_timeout_secs)),
@@ -211,6 +224,10 @@ impl RuntimeSettings {
             "docia_analysis_budget_secs" => {
                 self.docia_analysis_budget_secs = norm.as_u64().unwrap_or(450)
             }
+            "docia_prompt_max_chars" => {
+                self.docia_prompt_max_chars = norm.as_u64().unwrap_or(24_000) as usize
+            }
+            "docia_llm_num_ctx" => self.docia_llm_num_ctx = norm.as_u64().unwrap_or(16_384) as u32,
             "docia_model" => self.docia_model = norm.as_str().unwrap_or_default().to_string(),
             "docia_temperature" => self.docia_temperature = norm.as_f64().unwrap_or(0.1),
             "docia_llm_timeout_secs" => self.docia_llm_timeout_secs = norm.as_u64().unwrap_or(180),

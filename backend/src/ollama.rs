@@ -61,13 +61,23 @@ impl fmt::Display for OllamaError {
 impl std::error::Error for OllamaError {}
 
 /// Options LLM d'un appel (snapshot runtime — Task 4, spec §5.3) : le
-/// modèle, le timeout et la température sont lus à chaque traitement.
+/// modèle, le timeout, la température et la fenêtre de contexte sont lus
+/// à chaque traitement.
 #[derive(Debug, Clone)]
 pub struct LlmOptions {
     pub model: String,
     pub timeout_secs: u64,
     pub temperature: f64,
+    /// `num_ctx` Ollama (fix 0.8.1) : SANS lui, le défaut serveur (~2k
+    /// tokens) rogne le prompt d'un gros document et la sortie JSON est
+    /// coupée (« EOF while parsing ») → faux échecs retryables.
+    pub num_ctx: u32,
 }
+
+/// Défaut `num_ctx` du chemin historique `chat_json` (fallback texte-seul
+/// après 4xx vision — pas de snapshot runtime sous la main) : calé au
+///-dessus du cap prompt par défaut (24 000 chars ≈ 6-7k tokens).
+pub const NUM_CTX_DEFAUT: u32 = 16384;
 
 /// Modèle chargé en mémoire Ollama (sonde `/api/ps`, Task 8) : nom + VRAM
 /// occupée (octets) — l'onglet Moteur affiche le chargement réel du GPU.
@@ -143,6 +153,7 @@ impl OllamaClient {
                 model: self.model.clone(),
                 timeout_secs: self.timeout.as_secs(),
                 temperature: 0.1,
+                num_ctx: NUM_CTX_DEFAUT,
             },
         )
         .await
@@ -175,9 +186,11 @@ impl OllamaClient {
                 message_user,
             ],
             // JSON forcé : sortie contrainte au schéma du prompt (spec §4.1).
+            // num_ctx explicite (fix 0.8.1) : le défaut serveur (~2k) rogne
+            // le prompt des gros documents → sortie JSON tronquée.
             "stream": false,
             "format": "json",
-            "options": {"temperature": opts.temperature},
+            "options": {"temperature": opts.temperature, "num_ctx": opts.num_ctx},
         });
         let http = reqwest::Client::builder()
             .no_proxy() // trafic interne compose — JAMAIS de proxy d'env

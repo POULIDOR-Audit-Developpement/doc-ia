@@ -334,6 +334,10 @@ async fn chat_json_v_porte_les_images_dans_le_message_user() {
     assert_eq!(corps["format"], "json", "JSON forcé inchangé");
     assert_eq!(corps["stream"], false, "stream inchangé");
     assert_eq!(corps["options"]["temperature"], 0.1);
+    assert_eq!(
+        corps["options"]["num_ctx"], 16384,
+        "num_ctx porté par le payload (fix 0.8.1 — troncature JSON)"
+    );
 }
 
 #[tokio::test]
@@ -415,6 +419,7 @@ fn opts() -> LlmOptions {
         model: "docia-llm".to_string(),
         timeout_secs: 10,
         temperature: 0.1,
+        num_ctx: 16384,
     }
 }
 

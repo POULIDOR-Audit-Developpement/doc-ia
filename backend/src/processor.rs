@@ -187,13 +187,19 @@ impl Processor for TextV1 {
         // 5. Structuration LLM (JSON forcé + garde anti-hallucination).
         //    Image jointe en base64 sur le message user (chat_json_v) ;
         //    refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS
-        //    texte seul (miroir ged-am `vision_chat`). Task 5 (plan
-        //    2026-12-14) : annulation en vol (`select!` — l'abandon du
-        //    future coupe la requête reqwest), classification des échecs
+        //    texte seul (miroir ged-am `vision_chat`). Plan 2026-12-14 :
+        //    annulation en vol (`select!` dans appel_annulable — l'abandon
+        //    du future coupe la requête reqwest), classification des échecs
         //    systématiques (`fatal_depuis_ollama`) et retry conditionnel
-        //    anti cold-start sur timeout (sonde `/api/ps` : modèle devenu
-        //    chargé → 1 retry ; sinon Fatal, design §A).
-        let (systeme, utilisateur) = build_prompt(profile, &texte, settings);
+        //    anti cold-start sur timeout (sonde `/api/ps`). Fix 0.8.1 : le
+        //    texte PROMPTÉ est capé (tronquer_pour_prompt — sinon le modèle
+        //    rogne son JSON sur les gros documents) ; le texte persisté
+        //    reste complet, et num_ctx est calé au-dessus du cap.
+        let (systeme, utilisateur) = build_prompt(
+            profile,
+            &tronquer_pour_prompt(&texte, settings.docia_prompt_max_chars),
+            settings,
+        );
         let images_b64: Vec<String> = image
             .as_ref()
             .map(|(_, bytes)| base64::engine::general_purpose::STANDARD.encode(bytes))
@@ -203,6 +209,7 @@ impl Processor for TextV1 {
             model: settings.docia_model.clone(),
             timeout_secs: settings.docia_llm_timeout_secs,
             temperature: settings.docia_temperature,
+            num_ctx: settings.docia_llm_num_ctx,
         };
         // Checkpoint 3 : annulé entre extraction et LLM → sortie gratuite.
         verifier_annulation(cancel)?;
@@ -309,6 +316,23 @@ async fn appel_annulable(
 /// warning, aucun appel (jamais d'invention sur un document illisible).
 fn doit_appeler_llm(texte_ok: bool, image_presente: bool) -> bool {
     texte_ok || image_presente
+}
+
+/// Cap du texte PROMPTÉ (fix 0.8.1 — troncature JSON sur gros documents) :
+/// au-delà de `max` caractères, le texte est coupé aux frontières de char
+/// avec un marqueur portant le compte omis (le modèle ne doit pas croire
+/// qu'il a tout vu). Le texte PERSISTÉ (audit) n'est jamais capé — c'est
+/// le travail de l'appelant. `pub` : testé unitairement.
+pub fn tronquer_pour_prompt(texte: &str, max: usize) -> String {
+    let total = texte.chars().count();
+    if total <= max {
+        return texte.to_string();
+    }
+    let coupe: String = texte.chars().take(max).collect();
+    format!(
+        "{coupe}\n\n[… document tronqué — {} caractères omis …]",
+        total - max
+    )
 }
 
 /// Lit les 16 premiers octets du fichier (signature mime). Fichier
