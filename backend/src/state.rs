@@ -63,9 +63,7 @@ impl OllamaBreaker {
 
     pub fn est_ouvert(&self) -> bool {
         self.ouvert.load(Ordering::Relaxed)
-    }
-
-    pub fn raison(&self) -> Option<&'static str> {
+    }    pub fn raison(&self) -> Option<&'static str> {
         self.raison
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -108,6 +106,12 @@ impl OllamaBreaker {
             .derniere_sonde
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    }
+}
+
+impl Default for OllamaBreaker {
+    fn default() -> OllamaBreaker {
+        OllamaBreaker::new()
     }
 }
 

@@ -278,6 +278,7 @@ async fn migration_100_applies_despite_recorded_lower_version() {
             .fetch_one(&pool)
             .await
             .unwrap();
+    assert_eq!(marked.0, 1, "version 100 marquée appliquée");
     pool.close().await;
     teardown_db(&db.name).await;
 }
