@@ -180,11 +180,12 @@ builder, trait restant dyn-compatible) :
 (identique aux autres états terminaux), retrait du token du registre.
 Ni retry ni incrément d'attempts.
 
-**Route `POST /api/v1/analyses/{id}/cancel`** (admin.rs) — **console-only**
-(`require_role` ADMIN ; décision produit : l'annulation est un acte
-utilisateur console, PAS d'ajout au routeur composite M2M ni de nouvelle
-capabilité dans `m2m_share.yaml`. Seule la description du GET partagé, qui
-énumère les statuts, y est complétée avec `cancelled`) :
+**Route `POST /api/v1/analyses/{id}/cancel`** (admin.rs) — **console ET M2M**
+(amendement d'approbation utilisateur : la route est posée sur le routeur
+composite M2M en miroir de `reprocess` — appelable par la console
+(`require_role` ADMIN) **et** par les apps du parc via service account ;
+capabilité ajoutée à `m2m_share.yaml` + statut `cancelled` complété dans la
+description du GET partagé. Le contrat partagé s'étend explicitement, assumé) :
 
 | État analyse | Action | Réponse |
 |---|---|---|
