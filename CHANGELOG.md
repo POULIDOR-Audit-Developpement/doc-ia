@@ -1,5 +1,27 @@
 # Changelog - Doc IA
 
+## [0.8.1] - 14 décembre 2026
+
+### ⚡ JSON tronqué sur gros documents — cap prompté + num_ctx
+
+- **Cause racine** (constatée en prod sur un document de 43 354 caractères) :
+  le Modelfile ne règle pas `num_ctx` → défaut Ollama (~2k tokens) pour un
+  document ≈ 12k tokens → prompt rogné, espace de génération minuscule →
+  sortie JSON coupée (« EOF while parsing ») → 2 faux échecs retryables →
+  analyse réussie au 3ᵉ essai après ~11 min 42.
+- **Cap du texte prompté** : réglage runtime `docia_prompt_max_chars`
+  (défaut 24 000, plage 1 000–200 000) — au-delà, coupure aux frontières
+  de char avec marqueur `[… document tronqué — N caractères omis …]`.
+  Le texte PERSISTÉ (audit) reste complet.
+- **`num_ctx` explicite dans le payload** : réglage runtime
+  `docia_llm_num_ctx` (défaut 16 384, plage 512–32 768 — Qwen2.5-VL
+  supporte 128k), calé au-dessus du cap prompt ; s'applique aussi au
+  fallback texte-seul (`NUM_CTX_DEFAUT`).
+- Les deux réglages sont hot-reload dans l'onglet Réglages ; un prompt
+  capé à 24k chars ≈ 6-7k tokens + image vision rentre intégralement
+  dans 16 384 → sortie complète, tentative 1 réussie (~2-3 min au lieu
+  de 11 min 42 sur le même document).
+
 ## [0.8.0] - 14 décembre 2026
 
 ### ⚡ Échecs IA abrégés + annulation utilisateur
