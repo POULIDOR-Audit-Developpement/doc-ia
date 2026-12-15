@@ -1,0 +1,1564 @@
+/* SPDX-License-Identifier: MIT */
+/* Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor) */
+
+/* HUBCSS is the single theming source. These aliases forward the template's
+   legacy variable names to HUBCSS tokens so existing rules keep working and
+   dark mode is handled entirely by HUBCSS ([data-theme="dark"] flips --hub-*). */
+:root {
+  --text-primary: var(--hub-color-text);
+  --text-secondary: var(--hub-color-muted);
+  --accent: var(--hub-color-primary);
+  --success: var(--hub-color-success);
+  --error: var(--hub-color-danger);
+  --warning: var(--hub-color-warning);
+  --border: var(--hub-color-border);
+}
+
+/* PAS de reset universel `*` ici : il serait non-layered et écraserait — par
+   cascade — les paddings/margins des composants HUBCSS définis dans
+   @layer components (hub-table, hub-button, hub-badge, hub-stat-card…).
+   Une règle hors-layer bat toujours une règle dans un @layer, quelle que soit
+   sa spécificité. Le @layer base de global.css fait déjà ce reset, et la doc
+   HUBCSS/docs/CASCADE.md décrit le contrat complet (voir aussi son étude
+   de cas réelle, v0.1.2). */
+
+/* Shell applicatif (wrapper de RootLayout) — recette hub-shell :
+   colonne flex pleine hauteur, header + main s'empilent sans surprise */
+.app {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Titre du header (remplace les utilitaires Tailwind retirés) */
+.app-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Groupe titre + version dans le header */
+.header-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.header-version {
+  font-size: var(--hub-font-size-xs);
+  color: var(--text-secondary);
+  font-weight: var(--hub-font-weight-normal);
+}
+
+.container {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 20px;
+}
+
+.loading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+  font-size: 1.2rem;
+  color: var(--text-secondary);
+}
+
+/* Header */
+header {
+  background: var(--hub-color-surface);
+  padding: 15px 20px;
+  box-shadow: var(--shadow-hub);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+header h1 {
+  font-size: var(--hub-font-size-2xl);
+  color: var(--accent);
+}
+
+.header-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+/* Header responsive — en mobile, les groupes du header s'empilent au lieu
+   de déborder horizontalement (le flex space-between compressait les
+   libellés et poussait le nav hors écran sur les écrans < ~600px). */
+@media (max-width: 768px) {
+  header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .header-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+}
+
+/* User Info */
+.user-info {
+  display: flex;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.user-info-item {
+  flex: 1;
+  min-width: 200px;
+}
+
+.user-info-item label {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  margin-bottom: 5px;
+}
+
+.user-info-item .value {
+  font-weight: 600;
+  font-size: 1.1rem;
+}
+
+/* Test Grid */
+.test-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 15px;
+}
+
+.test-item {
+  background: var(--hub-color-page);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-sm);
+  padding: 15px;
+}
+
+.test-item h3 {
+  font-size: 0.95rem;
+  margin-bottom: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.test-item .endpoint {
+  font-family: var(--hub-font-mono);
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+}
+
+.test-item .required-role {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.test-result {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: var(--radius-hub-sm);
+  font-size: 0.85rem;
+}
+
+.test-result.success {
+  background: var(--hub-color-success-soft);
+  border: 1px solid var(--success);
+  color: var(--success);
+}
+
+.test-result.error {
+  background: var(--hub-color-danger-soft);
+  border: 1px solid var(--error);
+  color: var(--error);
+}
+
+/* Token Display */
+.token-display {
+  background: var(--hub-color-page);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-sm);
+  padding: 15px;
+  font-family: var(--hub-font-mono);
+  font-size: 0.8rem;
+  word-break: break-all;
+  max-height: 200px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.token-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.token-header h2 {
+  border: none;
+  margin: 0;
+  padding: 0;
+}
+
+/* Status Indicator */
+.status-indicator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--border);
+}
+
+.status-dot.online { background: var(--success); }
+.status-dot.offline { background: var(--error); }
+
+/* Login Prompt */
+.login-prompt {
+  text-align: center;
+  padding: 40px;
+}
+
+.login-prompt h2 {
+  border: none;
+  margin-bottom: 20px;
+}
+
+.login-prompt p {
+  color: var(--text-secondary);
+  margin-bottom: 20px;
+}
+
+/* Theme Toggle */
+.theme-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  font-size: 1.5rem;
+  cursor: pointer;
+  padding: 5px;
+  color: var(--hub-color-text);
+}
+
+/* M2M Tests Section */
+.m2m-tests h2 {
+  color: var(--accent);
+}
+
+.m2m-section {
+  margin-top: 15px;
+}
+
+.m2m-section-spaced {
+  margin-top: var(--hub-space-5);
+}
+
+.m2m-section h3 {
+  font-size: var(--hub-font-size-lg);
+  margin-bottom: 10px;
+  color: var(--text-primary);
+}
+
+.m2m-status-card {
+  background: var(--hub-color-page);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub);
+  padding: 15px;
+}
+
+.m2m-status-card .status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: var(--radius-hub-full);
+  font-size: 0.85rem;
+  font-weight: 500;
+  margin-bottom: 10px;
+}
+
+.m2m-status-card .status-badge.success {
+  background: var(--hub-color-success-soft);
+  color: var(--success);
+}
+
+.m2m-status-card .status-badge.error {
+  background: var(--hub-color-danger-soft);
+  color: var(--error);
+}
+
+.m2m-status-card .status-detail {
+  font-size: 0.9rem;
+  margin: 5px 0;
+  color: var(--text-secondary);
+}
+
+.m2m-status-card .status-detail code {
+  background: var(--hub-color-surface);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 0.85em;
+}
+
+.m2m-status-card .text-success {
+  color: var(--success);
+}
+
+.m2m-status-card .text-error {
+  color: var(--error);
+}
+
+/* Services List */
+.services-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.service-card {
+  background: var(--hub-color-page);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub);
+  padding: 15px;
+}
+
+.service-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.service-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.service-slug {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.service-description {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  margin-bottom: 8px;
+}
+
+.service-url code {
+  background: var(--hub-color-surface);
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-size: 0.8rem;
+  color: var(--accent);
+}
+
+.service-card .test-result {
+  margin-top: 12px;
+}
+
+.service-card .test-time {
+  margin-left: 10px;
+  font-size: 0.8rem;
+  opacity: 0.7;
+}
+
+.service-card .test-response {
+  margin-top: 8px;
+  padding: 8px;
+  background: var(--hub-color-surface);
+  border-radius: 4px;
+  font-size: 0.75rem;
+  max-height: 100px;
+  overflow-y: auto;
+}
+
+.service-card .test-error {
+  margin-top: 5px;
+  font-size: 0.85rem;
+}
+
+/* Panneau d'info M2M (remplace les styles inline de M2MTests) */
+.m2m-info {
+  margin-top: var(--hub-space-5);
+  padding: var(--hub-space-4);
+  background: var(--hub-color-page);
+  border-radius: var(--radius-hub);
+}
+
+.m2m-info h4 {
+  color: var(--text-primary);
+  margin-bottom: var(--hub-space-3);
+}
+
+.m2m-info > ul {
+  padding-left: var(--hub-space-5);
+  color: var(--text-secondary);
+}
+
+.m2m-info code {
+  background: var(--hub-color-surface);
+  padding: 2px 6px;
+  border-radius: var(--radius-hub-sm);
+  font-size: 0.85em;
+}
+
+.m2m-info summary {
+  cursor: pointer;
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.endpoint-list-details {
+  margin-top: var(--hub-space-3);
+}
+
+.endpoint-list {
+  margin-top: var(--hub-space-3);
+  font-size: var(--hub-font-size-base);
+}
+
+.endpoint-category {
+  margin-bottom: var(--hub-space-3);
+}
+
+.endpoint-category > strong {
+  color: var(--accent);
+}
+
+.endpoint-category ul {
+  margin: var(--hub-space-1) 0 0 0;
+  padding-left: var(--hub-space-5);
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .header-actions {
+    flex-direction: column;
+    gap: 5px;
+  }
+  
+  .service-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
+
+/* ============ Data Table (Test Backup) ============ */
+
+.data-table-actions {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 15px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.data-table-container {
+  overflow-x: auto;
+  margin: 15px 0;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.data-table th,
+.data-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.data-table th {
+  background: var(--hub-color-page);
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.data-table tbody tr:hover {
+  background: var(--hub-color-page);
+}
+
+.data-table .data-id {
+  font-family: var(--hub-font-mono);
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.data-table .data-name {
+  font-weight: 500;
+}
+
+.data-table .data-value {
+  font-family: var(--hub-font-mono);
+  color: var(--accent);
+}
+
+.data-table .data-user {
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+
+.data-table .data-date {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.data-table .data-actions {
+  display: flex;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+/* Inputs dans le tableau */
+.data-input {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-surface);
+  color: var(--text-primary);
+  font-size: 0.9rem;
+  width: 100%;
+  min-width: 100px;
+}
+
+.data-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.data-select {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-surface);
+  color: var(--text-primary);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.data-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* Formulaire d'ajout */
+.data-form {
+  background: var(--hub-color-page);
+  padding: 12px;
+  border-radius: var(--radius-hub-sm);
+  margin-bottom: 15px;
+}
+
+.data-form-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.data-form-row .data-input {
+  flex: 1;
+  min-width: 120px;
+}
+
+.data-form-row .data-select {
+  min-width: 120px;
+}
+
+/* États */
+.data-loading,
+.data-empty {
+  text-align: center;
+  padding: 30px;
+  color: var(--text-secondary);
+}
+
+.data-empty p {
+  margin-bottom: 15px;
+}
+
+.data-error {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+  padding: 10px 15px;
+  border-radius: var(--radius-hub-sm);
+  margin-bottom: 15px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--hub-space-2);
+}
+
+.data-error button {
+  background: none;
+  border: none;
+  font-size: 1.2rem;
+  cursor: pointer;
+  color: inherit;
+  padding: 0 5px;
+}
+
+/* Statistiques */
+.data-stats {
+  display: flex;
+  gap: 20px;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* Responsive */
+@media (max-width: 768px) {
+  .data-table th,
+  .data-table td {
+    padding: 8px 6px;
+    font-size: 0.8rem;
+  }
+  
+  .data-table-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  
+  .data-form-row {
+    flex-direction: column;
+  }
+  
+  .data-form-row .data-input,
+  .data-form-row .data-select {
+    width: 100%;
+  }
+}
+
+/* ============ Message Banner (bandeau pleine largeur) ============ */
+
+@keyframes messageBannerSlideIn {
+  from { opacity: 0; transform: translateX(30px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes messageBannerFadeIn {
+  from { opacity: 0; transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ── Conteneur fixe en haut à droite ── */
+.message-banner {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 12px;
+  width: min(400px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+
+/* ── Contrôles (Tout fermer) ── */
+.message-banner-controls {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+  width: 100%;
+  animation: messageBannerFadeIn 0.3s ease-out;
+}
+
+.message-banner-count {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--hub-color-surface);
+  padding: 4px 10px;
+  border-radius: var(--radius-hub-sm);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-hub);
+}
+
+.message-banner-dismiss-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--hub-color-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-full);
+  padding: 4px 14px;
+  cursor: pointer;
+  box-shadow: var(--shadow-hub);
+  transition: background var(--hub-transition-base), color var(--hub-transition-base);
+}
+
+.message-banner-dismiss-all:hover {
+  background: var(--hub-color-page);
+  color: var(--text-primary);
+}
+
+.message-banner-dismiss-all-icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* ── Carte de message ── */
+.message-banner-item {
+  pointer-events: auto;
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  gap: 12px;
+  padding: 16px;
+  background: var(--hub-color-surface);
+  border-radius: var(--radius-hub);
+  border-left: 4px solid var(--accent);
+  border-top: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow-hub-raised);
+  animation: messageBannerSlideIn 0.3s ease-out;
+  transition: border-color var(--hub-transition-slow);
+}
+
+.message-banner-item.urgent {
+  border-left-color: var(--error);
+}
+
+.message-banner-item.warning {
+  border-left-color: var(--warning);
+}
+
+.message-banner-item.normal {
+  border-left-color: var(--accent);
+}
+
+/* ── Icône ── */
+.message-banner-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.message-banner-icon-svg {
+  width: 20px;
+  height: 20px;
+}
+
+.message-banner-item.urgent .message-banner-icon-svg {
+  color: var(--error);
+}
+
+.message-banner-item.warning .message-banner-icon-svg {
+  color: var(--warning);
+}
+
+.message-banner-item.normal .message-banner-icon-svg {
+  color: var(--accent);
+}
+
+/* ── Contenu ── */
+.message-banner-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.message-banner-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.message-banner-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+
+.message-banner-item.urgent .message-banner-title {
+  color: var(--error);
+}
+
+.message-banner-item.warning .message-banner-title {
+  color: var(--hub-color-warning);
+}
+
+/* ── Bouton fermer ── */
+.message-banner-close {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  opacity: 0.5;
+  cursor: pointer;
+  padding: 4px;
+  margin: -4px -4px 0 0;
+  border-radius: var(--radius-hub-sm);
+  transition: opacity var(--hub-transition-base), background var(--hub-transition-base), color var(--hub-transition-base);
+}
+
+.message-banner-close:hover {
+  opacity: 1;
+  background: var(--hub-color-page);
+  color: var(--text-primary);
+}
+
+.message-banner-close-icon {
+  width: 16px;
+  height: 16px;
+}
+
+/* ── Corps du message ── */
+.message-banner-body {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  margin-top: 6px;
+  line-height: 1.5;
+}
+
+/* ── Bouton d'action ── */
+.message-banner-action-wrapper {
+  margin-top: 12px;
+}
+
+.message-banner-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--hub-color-primary-strong);
+  background: var(--hub-color-primary-soft);
+  border: 1px solid transparent;
+  padding: 6px 14px;
+  border-radius: var(--radius-hub-sm);
+  text-decoration: none;
+  transition: border-color var(--hub-transition-base), background var(--hub-transition-base);
+}
+
+.message-banner-action:hover {
+  border-color: var(--accent);
+}
+
+.message-banner-action-icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* ── Métadonnées ── */
+.message-banner-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  opacity: 0.7;
+  font-weight: 500;
+}
+
+.message-banner-sender {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.message-banner-sender-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  opacity: 0.5;
+}
+
+.message-banner-time {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.message-banner-time-icon {
+  width: 12px;
+  height: 12px;
+}
+
+/* ============ Message Archive (bouton flottant + panneau) ============ */
+
+.message-archive-btn {
+  position: fixed;
+  bottom: 20px;
+  right: 20px;
+  z-index: 1000;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-hub-full);
+  border: 1px solid var(--border);
+  background: var(--hub-color-surface);
+  color: var(--text-secondary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1rem;
+  opacity: 0.4;
+  transition: opacity var(--hub-transition-slow), transform var(--hub-transition-slow), box-shadow var(--hub-transition-slow);
+  box-shadow: var(--shadow-hub);
+}
+
+.message-archive-btn:hover {
+  opacity: 0.9;
+  transform: scale(1.1);
+  box-shadow: var(--shadow-hub-raised);
+}
+
+.message-archive-btn.has-unread {
+  opacity: 0.7;
+}
+
+/* Badge non-lus : blanc sur fond danger (recette .hub-button du DS) */
+.message-archive-badge {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  background: var(--error);
+  color: #fff;
+  border-radius: var(--radius-hub-full);
+  font-size: 0.6rem;
+  font-weight: bold;
+  min-width: 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 3px;
+}
+
+.message-archive-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1099;
+}
+
+.message-archive-panel {
+  position: fixed;
+  bottom: 66px;
+  right: 20px;
+  width: 370px;
+  max-height: 480px;
+  background: var(--hub-color-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub);
+  box-shadow: var(--shadow-hub-raised);
+  z-index: 1100;
+  display: flex;
+  flex-direction: column;
+  animation: messageArchiveSlideUp 0.2s ease-out;
+}
+
+@keyframes messageArchiveSlideUp {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.message-archive-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--hub-color-page);
+  border-radius: var(--radius-hub) var(--radius-hub) 0 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.message-archive-mark-all,
+.message-archive-close {
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 0.82rem;
+  padding: 2px 6px;
+  border-radius: var(--radius-hub-sm);
+  transition: background var(--hub-transition-base), color var(--hub-transition-base);
+}
+
+.message-archive-mark-all:hover,
+.message-archive-close:hover {
+  background: var(--border);
+  color: var(--text-primary);
+}
+
+.message-archive-list {
+  overflow-y: auto;
+  max-height: 400px;
+}
+
+.message-archive-empty {
+  color: var(--text-secondary);
+  text-align: center;
+  font-size: 0.85rem;
+  padding: 30px 16px;
+}
+
+.message-archive-msg {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+  transition: background 0.15s;
+}
+
+.message-archive-msg:last-child {
+  border-bottom: none;
+}
+
+.message-archive-msg.unread {
+  background: var(--hub-color-primary-soft);
+}
+
+.message-archive-msg.read {
+  opacity: 0.6;
+}
+
+.message-archive-msg.urgent {
+  border-left-color: var(--error);
+}
+
+.message-archive-msg.urgent.unread {
+  background: var(--hub-color-danger-soft);
+}
+
+.message-archive-msg.warning {
+  border-left-color: var(--warning);
+}
+
+.message-archive-msg.warning.unread {
+  background: var(--hub-color-warning-soft);
+}
+
+.message-archive-msg-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 8px;
+}
+
+.message-archive-msg-header strong {
+  font-size: 0.84rem;
+  color: var(--text-primary);
+}
+
+.message-archive-msg-time {
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+.message-archive-msg-body {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  margin-top: 4px;
+  max-height: 40px;
+  overflow: hidden;
+}
+
+.message-archive-msg-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.message-archive-msg-sender {
+  font-size: 0.68rem;
+  color: var(--text-secondary);
+  opacity: 0.6;
+}
+
+.message-archive-msg-action {
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  margin-right: 4px;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  color: var(--accent);
+  text-decoration: none;
+  transition: all 0.2s;
+}
+
+.message-archive-msg-action:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.message-archive-msg-read {
+  font-size: 0.72rem;
+  padding: 2px 8px;
+  border: 1px solid var(--success);
+  border-radius: 3px;
+  background: none;
+  color: var(--success);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.message-archive-msg-read:hover {
+  background: var(--success);
+  color: #fff;
+}
+
+/* Responsive — Message Banner & Archive */
+@media (max-width: 768px) {
+  .message-banner {
+    top: 12px;
+    right: 12px;
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    gap: 10px;
+  }
+
+  .message-banner-controls {
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .message-banner-item {
+    padding: 8px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .message-banner-body {
+    max-width: 100%;
+  }
+
+  .message-banner-meta {
+    flex-direction: row;
+    gap: 8px;
+  }
+
+  .message-archive-panel {
+    width: calc(100vw - 24px);
+    right: 12px;
+    bottom: 62px;
+  }
+}
+
+/* ============ Utilitaires partagés (remplacent les styles inline) ============ */
+
+/* Paragraphe d'introduction sous le titre d'un panel (ex-.card-intro,
+   renommé socle : la classe DS hub-panel ne fournit pas d'intro muted) */
+.app-intro,
+.card-intro {
+  color: var(--text-secondary);
+  margin-bottom: var(--hub-space-4);
+}
+
+/* Ligne d'actions dans un panel (ex-.card-actions, renommée socle :
+   flex-gap uniquement, le box model vient de hub-panel--padded) */
+.app-actions,
+.card-actions {
+  display: flex;
+  gap: var(--hub-space-3);
+  flex-wrap: wrap;
+}
+
+/* Titre de panel socle : la purge de `.card h2` a laissé les <h2> en tête
+   de hub-panel--padded (FormDemo, ErrorBoundary, UserCard, EndpointTests)
+   en style navigateur — le DS ne fournit pas ce motif lui-même */
+.hub-panel > h2:first-child {
+  color: var(--hub-color-accent);
+  font-size: var(--hub-font-size-lg);
+  border-bottom: 1px solid var(--hub-color-border);
+  padding-bottom: var(--hub-space-2);
+  margin-bottom: var(--hub-space-4);
+}
+
+/* Lien accentué dans le contenu */
+.app-link {
+  color: var(--accent);
+}
+
+/* ErrorBoundary (page d'erreur plein cadre) */
+.error-boundary {
+  padding: var(--hub-space-10);
+  text-align: center;
+}
+
+.error-boundary p {
+  color: var(--text-secondary);
+}
+
+/* ============ M2M (remplacent les styles inline de M2MTests) ============ */
+
+/* Barre d'outils section statut */
+.m2m-toolbar {
+  display: flex;
+  gap: var(--hub-space-3);
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: var(--hub-space-3);
+}
+
+/* Erreur globale affichée en tête de section M2M */
+.m2m-tests .test-result.error {
+  margin-bottom: var(--hub-space-4);
+}
+
+/* Actions découverte services */
+.m2m-actions {
+  display: flex;
+  gap: var(--hub-space-3);
+  margin-bottom: var(--hub-space-4);
+  flex-wrap: wrap;
+}
+
+/* Actions d'une carte service (select endpoint + bouton tester) */
+.service-actions {
+  display: flex;
+  gap: var(--hub-space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Select d'endpoint dans une carte service */
+.endpoint-select {
+  padding: 6px 10px;
+  border-radius: var(--radius-hub-sm);
+  border: 1px solid var(--border);
+  background: var(--hub-color-surface);
+  color: var(--text-primary);
+  font-size: var(--hub-font-size-sm);
+  min-width: 180px;
+  cursor: pointer;
+}
+
+.endpoint-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* Description de l'endpoint sélectionné */
+.endpoint-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--hub-font-size-sm);
+  color: var(--text-secondary);
+  margin-bottom: var(--hub-space-2);
+  font-style: italic;
+}
+
+/* Ligne "Endpoint testé" dans un résultat */
+.test-endpoint-label {
+  margin-bottom: 4px;
+  font-size: var(--hub-font-size-sm);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.test-endpoint-label code {
+  font-family: var(--hub-font-mono);
+}
+
+/* ============ Démo formulaire TanStack (FormDemo) ============ */
+
+.demo-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--hub-space-4);
+  margin-top: var(--hub-space-4);
+}
+
+.demo-form label {
+  display: block;
+  margin-bottom: var(--hub-space-1);
+  color: var(--text-secondary);
+  font-size: var(--hub-font-size-sm);
+}
+
+.demo-form-error {
+  color: var(--error);
+  font-size: var(--hub-font-size-sm);
+}
+
+.demo-form-footer {
+  display: flex;
+  gap: var(--hub-space-2);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+/* Libellé accessible pour boutons icône-seuls */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ============================================================
+   Composants socle — noms legacy émis par @poulidor/hub-socle
+   ============================================================ */
+/* Historique : la purge 715946f (oct. 2026) a retiré ces familles en
+   supposant les composants socle migrés vers hub-* — mais les composants
+   du PAQUET @poulidor/hub-socle (HUBsocle 2.38) émettent encore les
+   anciens noms (.btn, .role-badge, .category-badge, .empty-state),
+   ni définis par le DS (qui expose .hub-button/.hub-badge). Sans ces
+   règles, LoginPrompt/ErrorBoundary (montés) rendent des boutons non
+   stylés dans toute app créée depuis ce template. Portage identique à
+   celui livré dans exemple-app 0.4.1 — à retirer le jour où le socle
+   livre son propre CSS ou migre vers hub-*. Tokens uniquement. */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-hub-sm);
+  font-weight: var(--hub-font-weight-semibold);
+  font-size: 0.875rem;
+  line-height: 1;
+  cursor: pointer;
+  text-decoration: none;
+  transition: background var(--hub-transition-base), border-color var(--hub-transition-base), color var(--hub-transition-base);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Blanc constant (contraste sur fond coloré quelle que soit la thème,
+   recette .hub-button du DS / .message-archive-badge ci-dessus). */
+.btn-primary {
+  background: var(--hub-color-primary);
+  border-color: var(--hub-color-primary);
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--hub-color-primary-strong);
+  border-color: var(--hub-color-primary-strong);
+}
+
+.btn-secondary {
+  background: var(--hub-color-surface);
+  border-color: var(--hub-color-border);
+  color: var(--text-primary);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background: var(--hub-color-surface-muted);
+}
+
+.btn-danger {
+  background: var(--hub-color-danger);
+  border-color: var(--hub-color-danger);
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--hub-color-danger) 85%, #000);
+  border-color: color-mix(in srgb, var(--hub-color-danger) 85%, #000);
+}
+
+/* Petit bouton d'action — émis en combo « btn btn-small btn-* » par
+   TokenCard/M2MTests/DataTable du socle. */
+.btn-small {
+  min-height: 32px;
+  padding: 6px 12px;
+  font-size: 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.btn-small:hover:not(:disabled) {
+  background: var(--hub-color-surface-muted);
+}
+
+.btn-small:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Ordre cascade : la taille de .btn-small doit gagner sur la base .btn
+   pour les combos émis par le socle. */
+.btn.btn-small {
+  min-height: 32px;
+  padding: 6px 12px;
+  font-size: 0.85rem;
+}
+
+/* ============ Badges rôle / catégorie (UserCard, DataTable) ============ */
+
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: var(--radius-hub-full);
+  font-size: 0.75rem;
+  font-weight: var(--hub-font-weight-bold);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+.role-viewer {
+  background: var(--hub-color-surface-muted);
+  color: var(--text-secondary);
+}
+
+.role-user {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+.role-manager {
+  background: var(--hub-color-accent-soft);
+  color: var(--hub-color-accent-strong);
+}
+
+.role-admin {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+}
+
+.role-service {
+  background: var(--hub-color-success-soft);
+  color: var(--hub-color-success);
+}
+
+.category-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-hub-sm);
+  font-size: 0.72rem;
+  font-weight: var(--hub-font-weight-semibold);
+  background: var(--hub-color-surface-muted);
+  color: var(--text-secondary);
+}
+
+.category-general {
+  background: var(--hub-color-surface-muted);
+  color: var(--text-secondary);
+}
+
+.category-infrastructure {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+.category-stack {
+  background: var(--hub-color-accent-soft);
+  color: var(--hub-color-accent-strong);
+}
+
+.category-config {
+  background: var(--hub-color-success-soft);
+  color: var(--hub-color-success);
+}
+
+.category-custom {
+  background: var(--hub-color-warning-soft);
+  color: var(--hub-color-warning);
+}
+
+/* État vide (M2MTests — découverte sans résultat) */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--hub-space-2);
+  text-align: center;
+  color: var(--text-secondary);
+  padding: var(--hub-space-6) var(--hub-space-4);
+}
+
+/* Panneau de base émis par les composants socle (className="card") —
+   LoginPrompt monté sur / l'utilise ; la purge 715946f l'avait retiré
+   au profit de .hub-panel, jamais renommé côté socle. */
+.card {
+  background: var(--hub-color-surface);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  padding: var(--hub-space-4);
+}
+
+.card > h2:first-child {
+  color: var(--hub-color-accent);
+  font-size: var(--hub-font-size-lg);
+  border-bottom: 1px solid var(--hub-color-border);
+  padding-bottom: var(--hub-space-2);
+  margin-bottom: var(--hub-space-4);
+}
+
+/* Pied de pagination minimal (ExampleList — ‹ Page x/y ›) */
+.example-list-footer {
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-3);
+  margin-top: var(--hub-space-3);
+  color: var(--text-secondary);
+  font-size: var(--hub-font-size-sm);
+}
