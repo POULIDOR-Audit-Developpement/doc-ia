@@ -73,8 +73,11 @@ async def _run_capture(args: list[str], timeout_secs: int) -> str:
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_secs)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()  # reap (parité kill_on_drop : pas d'orphelin)
+        try:
+            proc.kill()
+            await proc.wait()  # reap (parité kill_on_drop : pas d'orphelin)
+        except ProcessLookupError:
+            pass  # déjà terminé entre le timeout et le kill
         raise ExtractionError(f"{program} : timeout de {timeout_secs}s dépassé") from None
     if proc.returncode != 0:
         # Parité {:?} Rust sur status.code() : signal → None

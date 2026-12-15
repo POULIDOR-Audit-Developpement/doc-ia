@@ -11,9 +11,12 @@ Env-only (jamais pilotables) : ``DOCIA_OLLAMA_URL``, ``DOCIA_PROCESSOR``
 (lus par backend/config.py).
 """
 import dataclasses
+import logging
 import math
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import select
 
 from config import Config
 
@@ -169,3 +172,28 @@ def apply_db_overrides(
             defaults[key] = value
     fields = {k.removeprefix("docia_"): v for k, v in defaults.items()}
     return RuntimeSettings(**fields), skipped
+
+
+async def reconcile_if_degraded(state, session_factory) -> None:
+    """Mode dégradé (échec de lecture des réglages au boot) : retente le
+    rebuild depuis les rows DB à chaque tick / GET settings, jusqu'à
+    convergence (parité reconcile_if_degraded Rust). Ajuste aussi le
+    sémaphore à la nouvelle cible."""
+    if not state.degraded:
+        return
+    try:
+        from models import AppSetting
+
+        async with session_factory() as session:
+            rows_db = (await session.execute(select(AppSetting))).scalars().all()
+        rs, _skipped = apply_db_overrides(
+            state.config, [(r.key, r.value) for r in rows_db]
+        )
+        state.store_settings(rs)
+        await state.semaphore.set_target(rs.max_concurrent_analyses)
+        state.degraded = False
+        logging.getLogger(__name__).info(
+            "🧰 Réglages runtime réconciliés avec la DB — mode dégradé levé"
+        )
+    except Exception:
+        pass  # retente au prochain tick (jamais bloquant)

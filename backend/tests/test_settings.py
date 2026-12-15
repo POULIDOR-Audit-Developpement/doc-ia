@@ -159,43 +159,40 @@ def test_runtime_snapshot_immuable():
 
 
 class TestAdjustableSemaphore:
-    def test_hausse_permets_concurrence(self):
-        async def run():
-            sem = AdjustableSemaphore(1)
-            await sem.set_target(3)
-            await asyncio.gather(sem.acquire(), sem.acquire(), sem.acquire())
+    """Style pytest-asyncio (async def + await) — JAMAIS asyncio.run() dans un
+    test : asyncio.run fait set_event_loop(None) en finalisation et casse le
+    setup des tests async suivants (pytest-asyncio 0.26 + Python 3.11)."""
 
-        asyncio.run(asyncio.wait_for(run(), timeout=2))
+    async def test_hausse_permets_concurrence(self):
+        sem = AdjustableSemaphore(1)
+        await sem.set_target(3)
+        await asyncio.wait_for(
+            asyncio.gather(sem.acquire(), sem.acquire(), sem.acquire()), timeout=2
+        )
 
-    def test_baisse_throttle(self):
-        async def run():
-            sem = AdjustableSemaphore(3)
-            await sem.set_target(1)
-            await sem.acquire()
-            # 2e acquire : plus de permis → bloque
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(sem.acquire(), timeout=0.2)
+    async def test_baisse_throttle(self):
+        sem = AdjustableSemaphore(3)
+        await sem.set_target(1)
+        await sem.acquire()
+        # 2e acquire : plus de permis → bloque
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sem.acquire(), timeout=0.2)
 
-        asyncio.run(run())
-
-    def test_plancher_1(self):
-        async def run():
-            sem = AdjustableSemaphore(3)
-            await sem.set_target(0)   # plancher 1
-            await sem.acquire()
-
-        asyncio.run(asyncio.wait_for(run(), timeout=2))
+    async def test_plancher_1(self):
+        sem = AdjustableSemaphore(3)
+        await sem.set_target(0)   # plancher 1
+        await sem.acquire()
 
 
 class TestCancellationToken:
-    def test_checkpoint_leve_si_annule(self):
+    async def test_checkpoint_leve_si_annule(self):
         token = CancellationToken()
         token.checkpoint()          # non annulé → rien
         token.cancel()
         with pytest.raises(TokenCancelled):
             token.checkpoint()
 
-    def test_is_cancelled(self):
+    async def test_is_cancelled(self):
         token = CancellationToken()
         assert token.is_cancelled() is False
         token.cancel()

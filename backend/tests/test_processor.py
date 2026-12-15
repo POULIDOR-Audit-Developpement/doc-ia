@@ -31,9 +31,9 @@ TEXTE_LONG = "Bonjour DOCIA " * 30  # 420 chars > seuil 200
 
 
 @pytest.fixture
-def app_state():
+async def app_state():
     cfg = Config.from_env()
-    state = AppState.from_config(cfg)
+    state = await AppState.from_config(cfg)
     fake = FakeOllama()
     fake.chat_v_result = lambda: LLM_OK
     state.ollama = fake
@@ -84,7 +84,7 @@ async def _retourne_none():
     return None
 
 
-def test_texte_insuffisant_sans_llm(app_state, tmp_path, monkeypatch):
+async def test_texte_insuffisant_sans_llm(app_state, tmp_path, monkeypatch):
     """Sous le seuil ET SANS image (rasterisation échouée) → propositions
     vides + warning, AUCUN appel LLM (jamais d'invention)."""
     source = tmp_path / "vide.pdf"
@@ -95,9 +95,7 @@ def test_texte_insuffisant_sans_llm(app_state, tmp_path, monkeypatch):
     )
     app_state.fake_ollama.chat_v_result = lambda: (_ for _ in ()).throw(AssertionError("LLM ne doit pas être appelé"))
 
-    result, texte = asyncio.run(
-        processor.process(app_state, "a1", _profil(), source, None)
-    )
+    result, texte = await processor.process(app_state, "a1", _profil(), source, None)
     assert result["warnings"] == ["texte_insuffisant"]
     assert result["classification"] == []
     assert app_state.fake_ollama.calls_chat_v == []
@@ -111,17 +109,17 @@ def _profil():
     }
 
 
-def test_format_non_supporte_skipped(app_state, tmp_path):
+async def test_format_non_supporte_skipped(app_state, tmp_path):
     from processor import ProcessorSkipped
 
     source = tmp_path / "doc.bin"
     source.write_bytes(b"PK\x03\x04" + b"0" * 64)
     with pytest.raises(ProcessorSkipped) as excinfo:
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, None))
+        await processor.process(app_state, "a1", _profil(), source, None)
     assert excinfo.value.reason == "format_non_supporte"
 
 
-def test_vision_4xx_fallback_texte_seul(app_state, tmp_path, caplog):
+async def test_vision_4xx_fallback_texte_seul(app_state, tmp_path, caplog):
     """Refus 4xx du modèle sur l'appel multimodal → retry UNE FOIS texte
     seul (chat_json), warning de log exact."""
     source = _source_pdf(tmp_path)
@@ -130,15 +128,13 @@ def test_vision_4xx_fallback_texte_seul(app_state, tmp_path, caplog):
     fake.chat_result = lambda: LLM_OK
 
     with caplog.at_level(logging.WARNING, logger="docia.processor"):
-        result, texte = asyncio.run(
-            processor.process(app_state, "a1", _profil(), source, None)
-        )
+        result, texte = await processor.process(app_state, "a1", _profil(), source, None)
     assert "vision refusée par le modèle (HTTP 422) — retry texte seul" in caplog.text
     assert len(fake.calls_chat) == 1          # UN SEUL retry texte seul
     assert result["classification"][0]["code"] == "contrat"
 
 
-def test_timeout_sonde_chargee_retry_accorde(app_state, tmp_path, caplog):
+async def test_timeout_sonde_chargee_retry_accorde(app_state, tmp_path, caplog):
     source = _source_pdf(tmp_path)
     fake = app_state.fake_ollama
     fake.chat_v_result = lambda: LLM_OK
@@ -154,16 +150,14 @@ def test_timeout_sonde_chargee_retry_accorde(app_state, tmp_path, caplog):
     fake.loaded_result = lambda: [{"name": "docia-llm:latest", "size_vram": 1}]
 
     with caplog.at_level(logging.WARNING, logger="docia.processor"):
-        result, _ = asyncio.run(
-            processor.process(app_state, "a1", _profil(), source, None)
-        )
+        result, _ = await processor.process(app_state, "a1", _profil(), source, None)
     assert "timeout LLM mais modèle désormais chargé — retry accordé (1 fois)" in caplog.text
     assert fake.calls_loaded == 1
     assert len(fake.calls_chat_v) == 2        # UN SEUL retry (le 2e passe)
     assert result["classification"][0]["code"] == "contrat"
 
 
-def test_timeout_sonde_modele_absent_fatal_exact(app_state, tmp_path):
+async def test_timeout_sonde_modele_absent_fatal_exact(app_state, tmp_path):
     from processor import ProcessorFatal
 
     source = _source_pdf(tmp_path)
@@ -171,14 +165,14 @@ def test_timeout_sonde_modele_absent_fatal_exact(app_state, tmp_path):
     fake.chat_v_result = lambda: OllamaDelai()
     fake.loaded_result = lambda: [{"name": "autre:latest", "size_vram": 1}]
     with pytest.raises(ProcessorFatal) as excinfo:
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, None))
+        await processor.process(app_state, "a1", _profil(), source, None)
     assert excinfo.value.args[0] == (
         "timeout_llm_sans_modele : timeout LLM et modèle non chargé "
         "— échec systématique probable"
     )
 
 
-def test_timeout_sonde_ko_fatal_exact(app_state, tmp_path):
+async def test_timeout_sonde_ko_fatal_exact(app_state, tmp_path):
     from processor import ProcessorFatal
 
     source = _source_pdf(tmp_path)
@@ -186,36 +180,36 @@ def test_timeout_sonde_ko_fatal_exact(app_state, tmp_path):
     fake.chat_v_result = lambda: OllamaDelai()
     fake.loaded_result = lambda: OllamaReseau("connexion refusée")
     with pytest.raises(ProcessorFatal) as excinfo:
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, None))
+        await processor.process(app_state, "a1", _profil(), source, None)
     # {sonde} = Display de l'erreur (parité fmt Rust)
     assert excinfo.value.args[0] == (
         "ollama_injoignable : timeout LLM puis sonde KO (Ollama injoignable : connexion refusée)"
     )
 
 
-def test_5xx_fatal_message_exact(app_state, tmp_path):
+async def test_5xx_fatal_message_exact(app_state, tmp_path):
     from processor import ProcessorFatal
 
     source = _source_pdf(tmp_path)
     app_state.fake_ollama.chat_v_result = lambda: OllamaStatut(500, " boom interne ")
     with pytest.raises(ProcessorFatal) as excinfo:
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, None))
+        await processor.process(app_state, "a1", _profil(), source, None)
     assert excinfo.value.args[0] == "ollama_5xx : HTTP 500 — boom interne"
 
 
-def test_reponse_illisible_retryable(app_state, tmp_path):
+async def test_reponse_illisible_retryable(app_state, tmp_path):
     from processor import ProcessorOther
 
     source = _source_pdf(tmp_path)
     app_state.fake_ollama.chat_v_result = lambda: OllamaReponse("contenu non-JSON")
     with pytest.raises(ProcessorOther) as excinfo:
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, None))
+        await processor.process(app_state, "a1", _profil(), source, None)
     assert excinfo.value.args[0] == (
         "appel LLM impossible : réponse illisible (contenu non-JSON)"
     )
 
 
-def test_checkpoint_avant_extraction(app_state, tmp_path):
+async def test_checkpoint_avant_extraction(app_state, tmp_path):
     """Token déjà annulé → Cancelled immédiat, AUCUNE extraction ni LLM."""
     from processor import ProcessorCancelled
 
@@ -224,10 +218,10 @@ def test_checkpoint_avant_extraction(app_state, tmp_path):
     token.cancel()
     app_state.fake_ollama.chat_v_result = lambda: (_ for _ in ()).throw(AssertionError("LLM appelé"))
     with pytest.raises(ProcessorCancelled):
-        asyncio.run(processor.process(app_state, "a1", _profil(), source, token))
+        await processor.process(app_state, "a1", _profil(), source, token)
 
 
-def test_checkpoint_apres_extraction(app_state, tmp_path):
+async def test_checkpoint_apres_extraction(app_state, tmp_path):
     """Annulé PENDANT l'extraction → checkpoint 2 → Cancelled sans LLM."""
     import extraction as extraction_mod
     from processor import ProcessorCancelled
@@ -247,20 +241,18 @@ def test_checkpoint_apres_extraction(app_state, tmp_path):
     try:
         app_state.fake_ollama.chat_v_result = lambda: (_ for _ in ()).throw(AssertionError("LLM appelé"))
         with pytest.raises(ProcessorCancelled):
-            asyncio.run(processor.process(app_state, "a1", _profil(), source, token))
+            await processor.process(app_state, "a1", _profil(), source, token)
     finally:
         processor.run_extraction = original
 
 
-def test_prompt_cappe_texte_persiste_complet(app_state, tmp_path):
+async def test_prompt_cappe_texte_persiste_complet(app_state, tmp_path):
     """Fix 0.8.1 : le texte PROMPTÉ est capé (suffixe), le texte PERSISTÉ
     reste complet."""
     long_texte = "Bonjour DOCIA " * 30   # 420 chars
     source = _source_pdf(tmp_path, long_texte)
     app_state.settings = dataclasses.replace(app_state.settings, prompt_max_chars=100)
-    result, texte = asyncio.run(
-        processor.process(app_state, "a1", _profil(), source, None)
-    )
+    result, texte = await processor.process(app_state, "a1", _profil(), source, None)
     system, user, images, opts = app_state.fake_ollama.calls_chat_v[0]
     # le suffixe est dans le texte JSON-échappé (retours = \n littéraux) ;
     # le compte omis = len(texte extrait) - prompt_max_chars
@@ -272,13 +264,11 @@ def test_prompt_cappe_texte_persiste_complet(app_state, tmp_path):
     assert opts.num_ctx == app_state.settings.llm_num_ctx
 
 
-def test_vision_jointe_en_base64(app_state, tmp_path):
+async def test_vision_jointe_en_base64(app_state, tmp_path):
     """Vision systématique sur PDF : la 1ʳᵉ page rasterisée part en base64
     standard sur le message user."""
     source = _source_pdf(tmp_path)
-    result, _ = asyncio.run(
-        processor.process(app_state, "a1", _profil(), source, None)
-    )
+    result, _ = await processor.process(app_state, "a1", _profil(), source, None)
     system, user, images, opts = app_state.fake_ollama.calls_chat_v[0]
     assert len(images) == 1
     import base64

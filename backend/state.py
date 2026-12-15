@@ -49,6 +49,20 @@ class AdjustableSemaphore:
         self._available = self._target
         self._cond = asyncio.Condition()
 
+    def __enter__(self):
+        raise TypeError("AdjustableSemaphore est asynchrone : utiliser 'async with'")
+
+    def __exit__(self, *exc):
+        return False
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.release()
+        return False
+
     @property
     def target(self) -> int:
         return self._target
@@ -105,7 +119,9 @@ class AppState:
     degraded: bool
 
     @classmethod
-    def from_config(cls, config: Any) -> "AppState":
+    async def from_config(cls, config: Any) -> "AppState":
+        """Primitives asyncio créées DANS la boucle courante (Python ≤ 3.11 :
+        Lock/Event/Condition captent le loop à la création)."""
         from settings import apply_db_overrides
 
         rs, _ = apply_db_overrides(config, [])

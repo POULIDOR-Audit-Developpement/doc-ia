@@ -38,7 +38,7 @@ def _client_with(handler) -> OllamaClient:
     return client
 
 
-def _captured_payload(client, **kwargs):
+async def _captured_payload(client, **kwargs):
     payloads = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -47,23 +47,18 @@ def _captured_payload(client, **kwargs):
 
     client._transport = httpx.MockTransport(handler)
 
-    async def run():
-        if kwargs.get("opts") is None:
-            await client.chat_json("SYS", "USR")
-        elif kwargs.get("images") is None:
-            await client.chat_json_v("SYS", "USR", [], kwargs["opts"])
-        else:
-            await client.chat_json_v("SYS", "USR", kwargs["images"], kwargs["opts"])
-
-    import asyncio
-
-    asyncio.run(run())
+    if kwargs.get("opts") is None:
+        await client.chat_json("SYS", "USR")
+    elif kwargs.get("images") is None:
+        await client.chat_json_v("SYS", "USR", [], kwargs["opts"])
+    else:
+        await client.chat_json_v("SYS", "USR", kwargs["images"], kwargs["opts"])
     return payloads["chat"]
 
 
-def test_payload_chat_json_v_complet():
+async def test_payload_chat_json_v_complet():
     client = _client_with(lambda request: httpx.Response(200))
-    payload = _captured_payload(
+    payload = await _captured_payload(
         client, images=["aWNvbg=="], opts=OPTS
     )
     assert payload["model"] == "docia-llm"
@@ -76,21 +71,20 @@ def test_payload_chat_json_v_complet():
     assert payload["options"] == {"temperature": 0.2, "num_ctx": 8192}
 
 
-def test_payload_sans_images_champ_absent():
+async def test_payload_sans_images_champ_absent():
     client = _client_with(lambda request: httpx.Response(200))
-    payload = _captured_payload(client, images=[], opts=OPTS)
+    payload = await _captured_payload(client, images=[], opts=OPTS)
     assert "images" not in payload["messages"][1]
 
 
-def test_chat_json_defauts_temperature_01_num_ctx_16384():
+async def test_chat_json_defauts_temperature_01_num_ctx_16384():
     client = _client_with(lambda request: httpx.Response(200))
-    payload = _captured_payload(client, images=None, opts=None)
+    payload = await _captured_payload(client, images=None, opts=None)
     assert payload["options"] == {"temperature": 0.1, "num_ctx": 16384}
 
 
-def test_erreurs_taxonomie():
-    import asyncio
-
+async def test_erreurs_taxonomie():
+    
     def reseau(request):
         raise httpx.ConnectError("connexion refusée")
 
@@ -107,21 +101,20 @@ def test_erreurs_taxonomie():
         await client.chat_json_v("S", "U", [], OPTS)
 
     with pytest.raises(OllamaReseau):
-        asyncio.run(run(_client_with(reseau)))
+        await run(_client_with(reseau))
     with pytest.raises(OllamaDelai):
-        asyncio.run(run(_client_with(timeout)))
+        await run(_client_with(timeout))
     with pytest.raises(OllamaStatut) as e500:
-        asyncio.run(run(_client_with(statut_500)))
+        await run(_client_with(statut_500))
     assert e500.value.args[0] == 500
     assert e500.value.args[1] == "boom interne"
     with pytest.raises(OllamaStatut) as e404:
-        asyncio.run(run(_client_with(statut_404)))
+        await run(_client_with(statut_404))
     assert e404.value.args[0] == 404
 
 
-def test_reponse_illisible():
-    import asyncio
-
+async def test_reponse_illisible():
+    
     def sans_content(request):
         return httpx.Response(200, json={"message": {}})
 
@@ -132,17 +125,16 @@ def test_reponse_illisible():
         await client.chat_json_v("S", "U", [], OPTS)
 
     with pytest.raises(OllamaReponse) as e1:
-        asyncio.run(run(_client_with(sans_content)))
+        await run(_client_with(sans_content))
     assert e1.value.args[0].startswith("champ message.content absent : ")
 
     with pytest.raises(OllamaReponse) as e2:
-        asyncio.run(run(_client_with(contenu_non_json)))
+        await run(_client_with(contenu_non_json))
     assert e2.value.args[0].startswith("contenu non-JSON : ")
 
 
-def test_list_models_et_erreurs():
-    import asyncio
-
+async def test_list_models_et_erreurs():
+    
     def ok(request):
         assert request.url.path == "/api/tags"
         return httpx.Response(200, json={"models": [
@@ -153,16 +145,15 @@ def test_list_models_et_erreurs():
         return httpx.Response(200, json={"note": "rien"})
 
     client = _client_with(ok)
-    assert asyncio.run(client.list_models()) == ["docia-llm:latest", "autre:7b"]
+    assert await client.list_models() == ["docia-llm:latest", "autre:7b"]
 
     with pytest.raises(OllamaReponse) as err:
-        asyncio.run(_client_with(sans_tableau).list_models())
+        await _client_with(sans_tableau).list_models()
     assert err.value.args[0].startswith("réponse sans tableau 'models' : ")
 
 
-def test_list_loaded_parse_prudent():
-    import asyncio
-
+async def test_list_loaded_parse_prudent():
+    
     def ok(request):
         assert request.url.path == "/api/ps"
         return httpx.Response(200, json={"models": [
@@ -175,9 +166,9 @@ def test_list_loaded_parse_prudent():
         return httpx.Response(200, json={"autres": 1})  # pas de tableau → []
 
     client = _client_with(ok)
-    loaded = asyncio.run(client.list_loaded())
+    loaded = await client.list_loaded()
     assert loaded == [{"name": "docia-llm:latest", "size_vram": 6500000000}]
-    assert asyncio.run(_client_with(vide).list_loaded()) == []
+    assert await _client_with(vide).list_loaded() == []
 
 
 def test_tag_tolerance():

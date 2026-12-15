@@ -49,7 +49,7 @@ class FakeRequest:
             yield self.body[i : i + self.chunk_size]
 
 
-def test_413_message_exact_et_early_abort():
+async def test_413_message_exact_et_early_abort():
     limite = 1048576  # 1 Mo
     gros = b"a" * (1048576 + 524288)  # 1,5 Mo
     body = _body([
@@ -58,7 +58,7 @@ def test_413_message_exact_et_early_abort():
     ])
     request = FakeRequest(body, chunk_size=65536)  # 24 chunks au total
     with pytest.raises(UploadTooLarge) as excinfo:
-        asyncio_run(streamer_fichier(request, limite))
+        await streamer_fichier(request, limite)
     assert excinfo.value.args[0] == (
         "Fichier trop volumineux : gros.pdf (1.1 Mo, maximum 1 Mo)"
     )
@@ -67,67 +67,61 @@ def test_413_message_exact_et_early_abort():
     # rien persisté sur disque
 
 
-def asyncio_run(coro):
-    import asyncio
-
-    return asyncio.run(coro)
-
-
-def test_champs_inconnus_ignores(tmp_path):
+async def test_champs_inconnus_ignores(tmp_path):
     body = _body([
         _part("meta", None, b"bruit"),
         _part("file", "ok.pdf", build_pdf(["Bonjour DOCIA " * 30]), "application/pdf"),
         _part("profile", None, b'{"categories":[],"fields":[]}'),
     ])
     request = FakeRequest(body)
-    path, profile = asyncio_run(streamer_fichier(request, 1048576))
+    path, profile = await streamer_fichier(request, 1048576)
     assert os.path.exists(path)
     assert profile == '{"categories":[],"fields":[]}'
     os.unlink(path)
 
 
-def test_file_duplique_dernier_gagnant():
+async def test_file_duplique_dernier_gagnant():
     body = _body([
         _part("file", "premier.pdf", b"PREMIER"),
         _part("file", "second.pdf", b"SECOND"),
         _part("profile", None, b"{}"),
     ])
     request = FakeRequest(body)
-    path, _ = asyncio_run(streamer_fichier(request, 1048576))
+    path, _ = await streamer_fichier(request, 1048576)
     with open(path, "rb") as f:
         assert f.read() == b"SECOND"
     os.unlink(path)
 
 
-def test_profile_json_string(tmp_path):
+async def test_profile_json_string(tmp_path):
     profil = b'{"categories":[{"code":"a","label":"A","description":null}],"fields":[]}'
     body = _body([
         _part("file", "f.pdf", build_pdf(["Bonjour DOCIA " * 30]), "application/pdf"),
         _part("profile", None, profil),
     ])
     request = FakeRequest(body)
-    _, profile = asyncio_run(streamer_fichier(request, 1048576))
+    _, profile = await streamer_fichier(request, 1048576)
     assert profile == profil.decode()
 
 
-def test_champ_file_manquant():
+async def test_champ_file_manquant():
     body = _body([_part("profile", None, b"{}")])
     request = FakeRequest(body)
     with pytest.raises(MissingFieldError) as excinfo:
-        asyncio_run(streamer_fichier(request, 1048576))
+        await streamer_fichier(request, 1048576)
     assert excinfo.value.field == "file"
 
 
-def test_champ_profile_manquant():
+async def test_champ_profile_manquant():
     body = _body([_part("file", "f.pdf", b"data")])
     request = FakeRequest(body)
     with pytest.raises(MissingFieldError) as excinfo:
-        asyncio_run(streamer_fichier(request, 1048576))
+        await streamer_fichier(request, 1048576)
     assert excinfo.value.field == "profile"
 
 
-def test_multipart_invalide():
+async def test_multipart_invalide():
     request = FakeRequest(b"n'importe quoi")
     request.headers = {"content-type": "text/plain"}
     with pytest.raises(MultipartInvalide):
-        asyncio_run(streamer_fichier(request, 1048576))
+        await streamer_fichier(request, 1048576)
