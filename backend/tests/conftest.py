@@ -283,3 +283,75 @@ async def pg_session(pg_engine) -> AsyncGenerator[AsyncSession, None]:
 
     async with async_session_maker() as session:
         yield session
+
+
+# ============================================================
+# DOC-IA : état partagé + clients par rôle (routes analyses/admin)
+# ============================================================
+
+@pytest.fixture
+async def docia_state():
+    """AppState doc-ia (primitives asyncio dans la boucle du test) + client
+    Ollama factice injecté (les tests d'API ne parlent pas à Ollama)."""
+    import dataclasses
+
+    from config import Config
+    from state import AppState
+
+    class _FakeOllama:
+        async def chat_json_v(self, system, user, images, opts):
+            raise AssertionError("Ollama ne doit pas être appelé par ces tests")
+
+        async def chat_json(self, system, user, opts=None):
+            raise AssertionError("Ollama ne doit pas être appelé par ces tests")
+
+        async def list_models(self):
+            return ["docia-llm:latest"]
+
+        async def list_loaded(self):
+            return []
+
+    cfg = Config.from_env()
+    state = await AppState.from_config(cfg)
+    state.ollama = _FakeOllama()
+    return state
+
+
+@pytest.fixture
+async def docia_app(app_with_db, docia_state, mock_hub_client, mock_hub_auth):
+    """App avec l'état doc-ia monté (routes analyses/admin)."""
+    app_with_db.state.docia = docia_state
+    return app_with_db
+
+
+@pytest.fixture
+async def docia_client(docia_app, mock_hub_auth) -> AsyncGenerator[AsyncClient, None]:
+    """Client service-account (M2M) — contrat POST/GET analyses."""
+    from tests.conftest import create_mock_token
+    from hub_socle.config import get_settings
+
+    mock_hub_auth.decode_token.return_value = create_mock_token(
+        username="sa_gedam", app_role="service", token_type="m2m"
+    )
+    transport = ASGITransport(app=docia_app)
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": "Bearer m2m_token"},
+    ) as ac:
+        yield ac
+
+
+@pytest.fixture
+async def docia_admin_client(docia_app, mock_hub_auth) -> AsyncGenerator[AsyncClient, None]:
+    """Client utilisateur admin (console)."""
+    mock_hub_auth.decode_token.return_value = create_mock_token(
+        username="admin", app_role="admin"
+    )
+    transport = ASGITransport(app=docia_app)
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": "Bearer admin_token"},
+    ) as ac:
+        yield ac

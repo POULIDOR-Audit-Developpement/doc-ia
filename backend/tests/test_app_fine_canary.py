@@ -71,6 +71,12 @@ async def file_client(app_on_file_db, file_engine, mock_hub_client, mock_hub_aut
 # ============================================================
 
 class TestCanary:
+    # ⚠️ doc-ia : le CRUD démo `items` du socle est DÉLIBÉRÉMENT non servi
+    # (parité app Rust — routes analyses+admin uniquement, design
+    # 2026-12-15-portage-fastapi-design.md §5). Les tests canari items du
+    # template (2→7) sont sans objet ici : /api/items → 404, couvert par
+    # tests/test_assembly.py::test_items_demo_absent.
+
     async def test_1_health_exposes_socle_version(self, app, client, mock_hub_client, mock_hub_auth):
         """socle_version est posé par le lifespan → on exécute le VRAI
         lifespan ASGI (§4) en mode dégradé (Hub mocké, hosts hors-ligne)."""
@@ -80,6 +86,7 @@ class TestCanary:
         assert resp.json()["socle_version"] == __version__
 
     async def test_2_create_item_visible_by_independent_session(self, file_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         """Écriture (session A via l'app) immédiatement visible par une
         session B indépendante — preuve du commit explicite du handler."""
         file_ac, file_engine = file_client
@@ -98,6 +105,7 @@ class TestCanary:
         assert rows, "l'écriture n'est pas visible par une session indépendante"
 
     async def test_3_create_item_via_api_201(self, authenticated_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         resp = await authenticated_client.post(
             "/api/items", json={"title": "canari-201"}
         )
@@ -106,23 +114,27 @@ class TestCanary:
         assert any(i["title"] == "canari-201" for i in listing["items"])
 
     async def test_4_list_items_filtered_by_owner(self, authenticated_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         await authenticated_client.post("/api/items", json={"title": "a-alice"})
         listing = (await authenticated_client.get("/api/items")).json()
         owners = {i["owner"] for i in listing["items"]}
         assert owners == {"testuser"}, f"cloisonnement owner rompu : {owners}"
 
     async def test_5_create_item_name_too_long_422(self, authenticated_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         resp = await authenticated_client.post(
             "/api/items", json={"title": "x" * 256}
         )
         assert resp.status_code == 422
 
     async def test_6_get_unknown_item_404(self, authenticated_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         resp = await authenticated_client.get("/api/items/999999")
         assert resp.status_code == 404
         assert "non trouvé" in resp.json()["detail"].lower()
 
     async def test_7_delete_item_then_404(self, authenticated_client):
+        pytest.skip("items démo non servi (parité Rust) — design 2026-12-15 §5")
         resp = await authenticated_client.post(
             "/api/items", json={"title": "à-supprimer"}
         )
