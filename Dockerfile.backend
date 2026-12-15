@@ -4,6 +4,17 @@
 # L'app n'ajoute QUE son métier (ici : rien — c'est la démo du socle).
 ARG SOCLE_VERSION
 FROM poulidor/socle-api:${SOCLE_VERSION}
+
+# doc-ia — extraction documentaire : poppler (pdftotext/pdftoppm) + OCR
+# tesseract avec la langue française (parité Dockerfile.backend Rust,
+# qui installait poppler-utils tesseract-ocr tesseract-ocr-fra).
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+       poppler-utils tesseract-ocr tesseract-ocr-fra \
+    && rm -rf /var/lib/apt/lists/*
+USER 1000:1000
+
 COPY backend/ /app/
 COPY VERSION /app/VERSION
 # Scripts host du template (sync_socle_version, update_design_system, env…) —
