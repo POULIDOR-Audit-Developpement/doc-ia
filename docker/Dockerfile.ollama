@@ -1,0 +1,63 @@
+# Doc IA — image Ollama « baked offline » (pattern ia-admin/Dockerfile.ollama)
+# Le GGUF Qwen2.5-VL-7B-Instruct Q4_K_M (unsloth, HuggingFace, licence
+# Apache 2.0) + son PROJECTOR vision mmproj-F16 sont TÉLÉCHARGÉS AU BUILD,
+# leurs sha256 sont vérifiés puis le modèle est importé dans les couches de
+# l'image via `ollama create` (Modelfile : FROM gguf + FROM mmproj — sans
+# le projector le modèle répondrait en texte seul, vision muette).
+# Au BOOT : `ollama serve` seul — AUCUN téléchargement, AUCUN `ollama pull`
+# (cf. docker/ollama-entrypoint.sh).
+# Build : docker compose build ollama
+#        (DOCIA_MODEL_URL / DOCIA_MODEL_SHA256 / DOCIA_MMPROJ_URL /
+#         DOCIA_MMPROJ_SHA256 : .env via compose, défauts ici)
+
+# Base épinglée (ruling F-④) : `latest` peut dériver silencieusement entre
+# deux builds — 0.40.17 est la version effective du premier bake (Lot F).
+FROM ollama/ollama:0.40.17
+
+# URLs + empreintes sha256 (surchargeables via build args compose/.env).
+# Repo unsloth/Qwen2.5-VL-7B-Instruct-GGUF (Apache 2.0) ; empreintes
+# revérifiées par sha256sum au build ci-dessous.
+ARG DOCIA_MODEL_URL=https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf
+ARG DOCIA_MODEL_SHA256=d16776dcd9a28d42758c2958ed3a752aabf20a305252cd64ff2be72b4a78c503
+ARG DOCIA_MMPROJ_URL=https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-F16.gguf
+ARG DOCIA_MMPROJ_SHA256=987dd0733033fb5dd9b124d1ca926ae865572e432384eee7618b2eec3e735e17
+
+# Nom logique du modèle servi (l'API doc-ia l'appelle via DOCIA_MODEL).
+ENV DOCIA_MODEL_NAME=docia-llm
+
+# GGUF conservé dans l'image (/models) : le volume nommé /root/.ollama est
+# pré-rempli depuis l'image au premier montage, et l'entrypoint peut
+# recréer le modèle HORS LIGNE si le volume préexiste et est vide.
+# curl n'est pas dans la base ollama/ollama → installé ici uniquement pour
+# le téléchargement du GGUF AU BUILD (il reste présent dans l'image finale
+# mais n'est jamais appelé au boot — aucun réseau au runtime) ; listes apt
+# purgées ensuite.
+RUN set -eux \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /models \
+    && curl -fL --retry 3 -o /models/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf "${DOCIA_MODEL_URL}" \
+    && echo "${DOCIA_MODEL_SHA256}  /models/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf" | sha256sum -c - \
+    && curl -fL --retry 3 -o /models/mmproj-F16.gguf "${DOCIA_MMPROJ_URL}" \
+    && echo "${DOCIA_MMPROJ_SHA256}  /models/mmproj-F16.gguf" | sha256sum -c -
+
+COPY docker/Modelfile /models/Modelfile
+
+# Import dans les couches de l'image : serveur ollama éphémère le temps du
+# `ollama create` (opération 100 % locale), vérification, puis arrêt.
+RUN set -eux; \
+    ollama serve & \
+    serve_pid=$!; \
+    i=0; until ollama list >/dev/null 2>&1; do \
+        i=$((i+1)); [ "$i" -gt 60 ] && { echo "ollama serve injoignable au build" >&2; exit 1; }; \
+        sleep 1; \
+    done; \
+    ollama create docia-llm -f /models/Modelfile \
+    && ollama list | grep -q docia-llm; \
+    kill "$serve_pid"; wait "$serve_pid" || true
+
+COPY docker/ollama-entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+ENTRYPOINT ["/entrypoint.sh"]
