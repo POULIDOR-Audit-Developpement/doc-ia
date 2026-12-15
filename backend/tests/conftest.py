@@ -23,6 +23,15 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sess
 import sys
 sys.path.insert(0, '.')
 
+# Capture des VRAIES valeurs PG AVANT le bloc d'herméticité ci-dessous (qui
+# force 127.0.0.1:1) — la fixture pg_engine (tests d'intégration PostgreSQL
+# jetable, miroir backend/tests/common/ Rust) doit joindre le PG réel.
+_REAL_PG_ENV = {
+    k: os.environ.get(k)
+    for k in ("POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_USER",
+              "POSTGRES_PASSWORD", "POSTGRES_DB")
+}
+
 # Créer un répertoire temporaire pour le storage AVANT tout import (socle lit
 # UPLOADS_DIR au 1er import).
 _test_uploads_dir = tempfile.mkdtemp(prefix="app_uploads_")
@@ -225,3 +234,50 @@ async def m2m_client(client, mock_hub_auth, mock_m2m_token) -> AsyncGenerator[As
 
     client.headers["Authorization"] = "Bearer mock_m2m_token"
     yield client
+
+
+# ============================================================
+# POSTGRESQL JETABLE (tests d'intégration — miroir harness Rust)
+# ============================================================
+
+@pytest.fixture
+async def pg_engine():
+    """Engine async sur une database PG jetable ``docia_test``.
+
+    Schema = ``Base.metadata.create_all`` (les modèles portent les mêmes
+    contraintes CHECK que la migration 020). Skip si le PG réel est
+    injoignable (runs host sans compose) — les tests PG tournent alors dans
+    ``make test-docker``.
+    """
+    pytest.importorskip("asyncpg")
+    from sqlalchemy.pool import NullPool
+
+    from tests.pg_utils import create_test_db, drop_test_db, pg_connection_params
+
+    params = pg_connection_params(_REAL_PG_ENV)
+    try:
+        dsn = await create_test_db(params)
+    except Exception as exc:  # PG injoignable (host sans compose) → skip
+        pytest.skip(f"PostgreSQL réel injoignable ({params['host']}:{params['port']}) : {exc}")
+
+    engine = create_async_engine(dsn, poolclass=NullPool, echo=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    yield engine
+
+    await engine.dispose()
+    await drop_test_db(params)
+
+
+@pytest.fixture
+async def pg_session(pg_engine) -> AsyncGenerator[AsyncSession, None]:
+    """Session sur la database PG jetable."""
+    async_session_maker = async_sessionmaker(
+        pg_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    async with async_session_maker() as session:
+        yield session
