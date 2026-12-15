@@ -1,0 +1,227 @@
+/* Doc IA — styles applicatifs (Task 11, console admin).
+   Le design system (HUBCSS) est servi depuis /design-system/current
+   (cf. index.html) : ne pas dupliquer de tokens ici, aucun hex — les
+   règles ci-dessous ne sont que les classes applicatives portées du
+   socle frontend (HUBsocle/frontend/src/styles.css, source canonique des
+   noms) pour les classes que la console consomme et que le build HUBCSS
+   0.3.3 ne fournit pas encore (cf. make lint-classes / CASCADE.md).
+   Dark mode automatique : tout passe par les tokens --hub-*. */
+
+/* ============ Carte (parité .card socle : h2 souligné accent) ============ */
+
+.card {
+  background: var(--hub-color-surface);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  padding: var(--hub-space-4);
+  margin-bottom: var(--hub-space-4);
+}
+
+.card > h2:first-child {
+  color: var(--hub-color-accent);
+  font-size: var(--hub-font-size-lg);
+  border-bottom: 1px solid var(--hub-color-border);
+  padding-bottom: var(--hub-space-2);
+  margin-bottom: var(--hub-space-4);
+}
+
+/* ============ Table de données (sous-ensemble .data-* socle) ============ */
+
+.data-table-container {
+  overflow-x: auto;
+  margin: var(--hub-space-4) 0;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.data-table th,
+.data-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--hub-color-border);
+}
+
+.data-table th {
+  background: var(--hub-color-page);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-muted);
+  font-size: 0.8rem;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.data-table tbody tr:hover {
+  background: var(--hub-color-page);
+}
+
+.data-table .data-id {
+  font-family: var(--hub-font-mono);
+  color: var(--hub-color-muted);
+  font-size: 0.85rem;
+}
+
+.data-table .data-date {
+  font-size: 0.8rem;
+  color: var(--hub-color-muted);
+  white-space: nowrap;
+}
+
+.data-table .data-actions {
+  display: flex;
+  gap: var(--hub-space-1);
+  white-space: nowrap;
+}
+
+/* ============ États de liste (parité socle) ============ */
+
+.data-loading,
+.data-empty {
+  text-align: center;
+  padding: var(--hub-space-6);
+  color: var(--hub-color-muted);
+}
+
+.data-error {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+  padding: 10px 15px;
+  border-radius: var(--radius-hub-sm);
+  margin-bottom: var(--hub-space-4);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--hub-space-2);
+}
+
+.data-error button {
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* ============ Badges de statut des analyses ============ */
+/* Base parité .category-badge socle ; variantes locales docia-badge-* —
+   un état = une teinte token (warning/primary/success/muted/danger). */
+
+.category-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-hub-sm);
+  font-size: 0.72rem;
+  font-weight: var(--hub-font-weight-semibold);
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.docia-badge-pending {
+  background: var(--hub-color-warning-soft);
+  color: var(--hub-color-warning);
+}
+
+.docia-badge-running {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+.docia-badge-done {
+  background: var(--hub-color-success-soft);
+  color: var(--hub-color-success);
+}
+
+.docia-badge-skipped {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.docia-badge-error {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+}
+
+/* Annulée (plan 2026-12-14) : terminal NEUTRE — même teinte muted que
+   « Ignorée » (ni succès, ni échec : c'est un acte utilisateur). */
+.docia-badge-cancelled {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+/* ============ Shell applicatif (hub-shell > header > hub-container) ============ */
+/* Recette canonique HUBCSS (HOW2USE.md). Le header global est HORS périmètre
+   HUBCSS : sa barre (surface, ombre, répartition, empilement mobile) se style
+   ICI, en tokens --hub-* uniquement. Les classes composants du Header socle
+   (header-version, theme-toggle, status-*, btn-*) viennent de
+   '@poulidor/hub-socle/styles.css' (main.jsx) — ne pas les dupliquer. */
+
+.loading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100dvh;
+  font-size: 1.2rem;
+  color: var(--hub-color-muted);
+}
+
+/* Barre du header GLOBAL ciblée par imbrication .hub-shell > header : l'app
+   a un <header> de page inline DANS main.hub-container (titre Doc IA + user)
+   dont les styles inline ne couvrent que le padding — un `header` nu ici lui
+   ajouterait background/ombre/flex (changement visuel non désiré). */
+.hub-shell > header {
+  background: var(--hub-color-surface);
+  padding: 15px 20px;
+  box-shadow: var(--shadow-hub);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+/* Titre du header global (le h1 de page « Doc IA » n'est pas concerné :
+   il vit sous main.hub-container, pas sous un header direct de .hub-shell). */
+.hub-shell > header h1 {
+  font-size: var(--hub-font-size-2xl);
+  color: var(--hub-color-accent);
+}
+
+/* ============ Drawer de détail d'analyse (Task 9, spec §6.2) ============ */
+/* Le SEUL nouveau pattern CSS de la console : panneau latéral fixe à
+   droite, apparition sèche (aucune animation — char performance),
+   tokens --hub-* uniquement (dark mode automatique). ≤ 768 px
+   (breakpoint du header) : le drawer passe en plein écran. */
+
+.docia-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(560px, 92vw);
+  background: var(--hub-color-surface);
+  border-left: 1px solid var(--hub-color-border);
+  box-shadow: var(--shadow-hub-raised);
+  z-index: var(--hub-z-overlay);
+  overflow-y: auto;
+  padding: var(--hub-space-4);
+}
+
+@media (max-width: 768px) {
+  .docia-drawer {
+    width: 100%;
+    border-left: none;
+  }
+}
+
+/* Mobile : les groupes du header s'empilent au lieu de déborder
+   horizontalement (le flex space-between compressait les libellés). */
+@media (max-width: 768px) {
+  .hub-shell > header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}
