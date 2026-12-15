@@ -1,61 +1,28 @@
-# Doc IA
+# Doc IA — Service d'intelligence documentaire du parc POULIDOR
 
-Application Doc IA
+Classification documentaire et suggestions de rangement, 100 % auto-hébergé :
+PDF/image → extraction (poppler + OCR tesseract) → analyse LLM vision locale
+(Ollama GPU, Qwen2.5-VL) → classification avec confidences + champs extraits
++ warnings, en human-in-the-loop côté app consommatrice (ged-am).
 
-Initialisée comme application métier (type `business` du certificat Hub).
+Service **partagé** du parc (`IS_SHARED=true`) : endpoints M2M dans
+`backend/m2m_share.yaml` — voir `docs/API.md` pour le contrat.
 
-## 🚀 Démarrage rapide
+## Stack (portage 1.0.0)
 
-### Prérequis
+- Backend **FastAPI** (app fine sur socle `poulidor/socle-api`) — portage du
+  backend Rust 0.8.1 (archivé, contrat inchangé) ;
+- Worker asyncio : PostgreSQL `FOR UPDATE SKIP LOCKED`, retries, budget,
+  annulation en vol, circuit breaker Ollama ;
+- Ollama GPU (Qwen2.5-VL-7B-Instruct, image `doc-ia-ollama`) ;
+- Frontend React + HUBCSS (`@poulidor/hub-socle`) : console admin
+  Analyses / Jobs / Moteur / Réglages.
 
-- Docker et Docker Compose
-- Accès au Hub (authentification centralisée)
-
-### Lancer l'application
+## Démarrage
 
 ```bash
-# Linux / macOS
-bash ACTIONS/LINUX/START.sh
-
-# Windows
-ACTIONS\WINDOWS\START.bat
+make sync-env && make up && make health
 ```
 
-### Accéder à l'application
-
-- Frontend : http://localhost:
-- API : http://localhost:
-- Documentation API : http://localhost:/docs
-
-## 🛠️ Actions disponibles
-
-Toutes les actions sont sous `ACTIONS/<OS>/` :
-
-| Action          | Description                                    |
-|-----------------|------------------------------------------------|
-| `START [-fe\|-be]` | down + build + up (full ou frontend/backend)|
-| `STOP`          | docker compose down                            |
-| `RESTART [-fe\|-be]` | docker compose restart                    |
-| `LOGS [-fe\|-be\|-db]` | logs (suit en TTY)                     |
-| `STATUS`        | ps + health check API                          |
-| `UPDATE`        | git pull + build + up                          |
-| `BACKUP_DB`     | dump PostgreSQL → `./backups/`                 |
-| `DELETE_DATA`   | down -v (DESTRUCTIF, confirmation requise)     |
-| `SHELL_API`     | bash dans le conteneur api                     |
-| `SHELL_DB`      | psql dans le conteneur postgres                |
-| `TEST`          | pytest dans le conteneur api                   |
-| `COMMIT`        | bump version + changelog + git commit          |
-
-## 🔐 Authentification
-
-Cette application utilise le système d'authentification centralisé du Hub.
-
-## 🔧 Configuration
-
-| Variable | Valeur |
-|----------|--------|
-| `APP_SLUG` | `doc-ia` |
-| `API_PORT` | `` |
-| `FRONTEND_PORT` | `` |
-| `HUB_HOST` | `192.168.1.68` |
-
+Docs : `docs/API.md` (contrat), `docs/superpowers/specs/` (conception du
+portage et spec fondatrice), `CHANGELOG.md` (historique).
