@@ -261,6 +261,8 @@ async def pg_engine():
         pytest.skip(f"PostgreSQL réel injoignable ({params['host']}:{params['port']}) : {exc}")
 
     engine = create_async_engine(dsn, poolclass=NullPool, echo=False)
+    import models  # noqa: F401 — enregistre les tables sur Base.metadata AVANT create_all
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
