@@ -31,6 +31,7 @@ demo_items.router.routes.clear()
 import models  # noqa: E402,F401 — enregistre les tables sur Base.metadata
 from config import Config  # noqa: E402
 from ollama import OllamaClient  # noqa: E402
+from routes.admin import router as admin_router  # noqa: E402
 from routes.analyses import router as analyses_router  # noqa: E402
 from state import AppState  # noqa: E402
 
@@ -76,7 +77,7 @@ async def lifespan_docia(app):
 
 
 app = create_app(
-    routers=[analyses_router],
+    routers=[analyses_router, admin_router],
     models=[models.Analysis, models.Job, models.AppSetting],
     lifespan_extra=lifespan_docia,
 )
