@@ -39,9 +39,19 @@ class OllamaError(Exception):
 class OllamaReseau(OllamaError):
     """Serveur injoignable (connexion refusée, DNS, TLS…)."""
 
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return f"Ollama injoignable : {self.detail}"
+
 
 class OllamaDelai(OllamaError):
     """Timeout dépassé (modèle à froid trop lent compris)."""
+
+    def __str__(self) -> str:
+        return "Ollama : timeout dépassé"
 
 
 class OllamaStatut(OllamaError):
@@ -52,9 +62,19 @@ class OllamaStatut(OllamaError):
         self.code = code
         self.corps = corps
 
+    def __str__(self) -> str:
+        return f"Ollama : statut HTTP {self.code} — {self.corps.strip()}"
+
 
 class OllamaReponse(OllamaError):
     """Réponse 2xx illisible (JSON invalide, message.content absent…)."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+    def __str__(self) -> str:
+        return f"Ollama : réponse illisible ({self.detail})"
 
 
 @dataclasses.dataclass

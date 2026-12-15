@@ -9,7 +9,6 @@ absents (ils sont présents sur le poste dev et DANS l'image backend).
 Les PDF de fixture sont générés à l'exécution (xref calculé) — aucun
 binaire committé.
 """
-import base64
 import shutil
 
 import pytest
@@ -21,50 +20,9 @@ from extraction import ExtractionError
 HAVE_TOOLS = all(shutil.which(t) for t in ("pdftotext", "pdftoppm", "tesseract"))
 needs_tools = pytest.mark.skipif(not HAVE_TOOLS, reason="poppler/tesseract absents")
 
-PNG_1X1 = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
-    "AAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
-)
 
 
-def _build_pdf(page_texts: list[str]) -> bytes:
-    """PDF minimal valide (xref calculé) — 1 page par texte de la liste."""
-    n = len(page_texts)
-    objs: dict[int, bytes] = {}
-    objs[1] = b"<< /Type /Catalog /Pages 2 0 R >>"
-    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(n))
-    objs[2] = f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode()
-    objs[3] = (
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
-    )
-    for i, text in enumerate(page_texts):
-        page_num = 4 + 2 * i
-        content_num = 5 + 2 * i
-        objs[page_num] = (
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            f"/Contents {content_num} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
-        ).encode()
-        stream = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET".encode()
-        objs[content_num] = (
-            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
-            + stream + b"\nendstream"
-        )
-    out = b"%PDF-1.4\n"
-    offsets: dict[int, int] = {}
-    for num in sorted(objs):
-        offsets[num] = len(out)
-        out += f"{num} 0 obj\n".encode() + objs[num] + b"\nendobj\n"
-    xref_pos = len(out)
-    total = len(objs) + 1
-    out += f"xref\n0 {total}\n".encode()
-    out += b"0000000000 65535 f \n"
-    for num in sorted(objs):
-        out += f"{offsets[num]:010d} 00000 n \n".encode()
-    out += (
-        f"trailer\n<< /Size {total} /Root 1 0 R >>\n"
-        f"startxref\n{xref_pos}\n%%EOF\n"
-    ).encode()
-    return out
+from tests.pdf_fixture import PNG_1X1, build_pdf as _build_pdf
 
 
 @pytest.fixture
@@ -76,14 +34,14 @@ def rs():
 @pytest.fixture
 def text_pdf(tmp_path):
     p = tmp_path / "text.pdf"
-    p.write_bytes(_build_pdf(["Bonjour DOCIA portage vers FastAPI"]))
+    p.write_bytes(_build_pdf([["Bonjour DOCIA portage vers FastAPI"]]))
     return p
 
 
 @pytest.fixture
 def scan_pdf(tmp_path):
     p = tmp_path / "scan.pdf"
-    p.write_bytes(_build_pdf([""]))  # page sans couche texte → chemin OCR
+    p.write_bytes(_build_pdf([[""]]))  # page sans couche texte → chemin OCR
     return p
 
 

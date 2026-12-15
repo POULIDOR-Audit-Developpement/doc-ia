@@ -35,6 +35,9 @@ class CancellationToken:
         if self._event.is_set():
             raise TokenCancelled()
 
+    async def wait(self) -> None:
+        await self._event.wait()
+
 
 class AdjustableSemaphore:
     """Permis ajustables à chaud (parité tokio Semaphore + add/forget_permits,
