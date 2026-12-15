@@ -206,3 +206,27 @@ def test_parse_llm_json_garde_et_defaults():
     # forme non conforme (classification pas un tableau) → résultat VIDE
     out = parse_llm_json({"classification": "bavardage"}, PROFIL)
     assert out == {"classification": [], "fields": {}, "warnings": []}
+
+
+def test_parse_llm_json_defaults_serde_champs_absents():
+    """C3 (review) : parité serde v0.4.1 — clés ABSENTES → défauts (un LLM
+    omet fréquemment confidence/alternates) ; seule une VALEUR non conforme
+    vide le résultat entier."""
+    out = parse_llm_json(
+        {"classification": [{"code": "contrat"}], "fields": {"titre": {"value": "T"}}},
+        PROFIL,
+    )
+    assert out["classification"][0]["code"] == "contrat"
+    assert out["classification"][0]["confidence"] == 0.0
+    assert out["classification"][0]["alternates"] == []
+    assert out["fields"]["titre"]["value"] == "T"
+    assert out["fields"]["titre"]["confidence"] == 0.0
+
+
+def test_parse_llm_json_type_invalide_vide_tout():
+    out = parse_llm_json(
+        {"classification": [{"code": "c", "confidence": "x"}]}, PROFIL
+    )
+    assert out == {"classification": [], "fields": {}, "warnings": []}
+    out = parse_llm_json({"fields": {"titre": {"value": 42}}}, PROFIL)
+    assert out == {"classification": [], "fields": {}, "warnings": []}

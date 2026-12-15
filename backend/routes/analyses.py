@@ -24,7 +24,7 @@ from hub_socle.database import get_db
 
 from models import Analysis, Job
 from upload import MissingFieldError, MultipartInvalide, UploadTooLarge, streamer_fichier
-from validation import validate_profile
+from validation import validate_profile, valider_structure_profil
 
 router = APIRouter()
 
@@ -65,6 +65,10 @@ async def create_analysis(
     except ValueError as err:
         _purger(source_path)
         return _erreur(422, f"Profil invalide : {err}")
+    erreur_structure = valider_structure_profil(profile)
+    if erreur_structure is not None:
+        _purger(source_path)
+        return _erreur(422, f"Profil invalide : {erreur_structure}")
     erreur_profil = validate_profile(profile)
     if erreur_profil is not None:
         _purger(source_path)

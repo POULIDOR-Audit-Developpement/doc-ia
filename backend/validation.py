@@ -15,6 +15,45 @@ from typing import Any
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
+def valider_structure_profil(profile: Any) -> str | None:
+    """Parité désérialisation serde du ``Profile`` Rust (analyses.rs
+    parser_profil) : structure typée stricte AVANT la validation métier.
+    Retourne le message d'erreur (préfixé « Profil invalide : » côté route)
+    ou None. Les clés inconnues sont IGNORÉES (serde), jamais les types."""
+    if not isinstance(profile, dict):
+        return "objet attendu"
+    categories = profile.get("categories", [])
+    if not isinstance(categories, list):
+        return "categories : liste attendue"
+    for categorie in categories:
+        if not isinstance(categorie, dict):
+            return "categories : objets attendus"
+        if not isinstance(categorie.get("code"), str):
+            return "categories : code (chaîne) requis"
+        if not isinstance(categorie.get("label"), str):
+            return "categories : label (chaîne) requis"
+        description = categorie.get("description")
+        if description is not None and not isinstance(description, str):
+            return "categories : description (chaîne ou null) attendue"
+    champs = profile.get("fields", [])
+    if not isinstance(champs, list):
+        return "fields : liste attendue"
+    for champ in champs:
+        if not isinstance(champ, dict):
+            return "fields : objets attendus"
+        if not isinstance(champ.get("name"), str):
+            return "fields : name (chaîne) requis"
+        if champ.get("type") not in ("text", "date"):
+            return "fields : type (text ou date) requis"
+        description = champ.get("description")
+        if description is not None and not isinstance(description, str):
+            return "fields : description (chaîne ou null) attendue"
+    locale = profile.get("locale")
+    if locale is not None and not isinstance(locale, str):
+        return "locale : chaîne ou null attendue"
+    return None
+
+
 def validate_profile(profile: dict[str, Any]) -> str | None:
     """Première erreur du profil, ou None si valide (parité Result<(),String>
     Rust : UN seul message, le premier trouvé)."""

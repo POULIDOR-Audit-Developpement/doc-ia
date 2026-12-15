@@ -376,7 +376,7 @@ async def admin_get_settings(
         await db.execute(text("SELECT key, value, updated_by, updated_at FROM app_settings"))
     ).mappings().all()
     rows_by_key = {r["key"]: r for r in rows}
-    defaults = build_defaults(cfg)
+    defaults = build_defaults()  # défauts CODE (env vide), parité settings.rs l.379
     rs = state.snapshot()
     settings_out = {}
     for key, spec in CATALOG.items():

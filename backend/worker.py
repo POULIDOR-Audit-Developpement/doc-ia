@@ -56,6 +56,33 @@ class ClaimedJob:
     attempts: int
 
 
+def _annule_tardivement(state: AppState, analysis_id: str) -> bool:
+    """Relecture FRAÎCHE du registre de tokens (parité annulation_tardive
+    worker.rs l.487-495) : la route cancel peut avoir créé/signalé le token
+    APRÈS le claim — toute finalisation diverge alors vers cancelled."""
+    token = state.cancel_tokens.get(analysis_id)
+    return token is not None and token.is_cancelled()
+
+
+def raison_breaker(state: AppState, fatal_message: str) -> None:
+    """Mapping Fatal → raison d'ouverture du breaker (parité worker.rs
+    l.693-706) : budget_depasse n'ouvre RIEN ; 4xx → modele_absent ;
+    injoignable/5xx/timeout-sans-modele → panne ; inconnu → rien."""
+    if fatal_message.startswith("budget_depasse"):
+        return
+    if fatal_message.startswith("ollama_4xx"):
+        state.breaker.open = True
+        state.breaker.reason = "modele_absent"
+        logger.error("🧯 Breaker ouvert (modele_absent) : %s", fatal_message)
+        return
+    if fatal_message.startswith(
+        ("ollama_injoignable", "ollama_5xx", "timeout_llm_sans_modele")
+    ):
+        state.breaker.open = True
+        state.breaker.reason = "panne"
+        logger.error("🧯 Breaker ouvert (panne) : %s", fatal_message)
+
+
 async def claim_job(session: AsyncSession) -> ClaimedJob | None:
     """Claim atomique (SKIP LOCKED) + passage de l'analyse en ``running``."""
     result = await session.execute(_CLAIM_SQL)
@@ -322,6 +349,19 @@ async def run_once(state: AppState, session_factory) -> bool:
 
 
 async def process_job(state: AppState, job: ClaimedJob, session_factory) -> None:
+    try:
+        await _process_job_interne(state, job, session_factory)
+    except Exception as err:
+        # I7a (review) : échec d'ÉCRITURE de la persistance → re-queue
+        # (parité worker.rs l.524-527) — jamais job running pour toujours.
+        if isinstance(err, asyncio.CancelledError):
+            raise
+        logger.error("❌ Persistance échouée pour %s — re-queue : %s",
+                     job.analysis_id, err)
+        await fail_job(state, job, f"échec de persistance : {err}", session_factory)
+
+
+async def _process_job_interne(state: AppState, job: ClaimedJob, session_factory) -> None:
     analysis_id = job.analysis_id
     token = state.cancel_tokens.get(analysis_id)
     rs = state.snapshot()
@@ -361,43 +401,57 @@ async def process_job(state: AppState, job: ClaimedJob, session_factory) -> None
                     f"budget_depasse : budget d'analyse dépassé ({rs.analysis_budget_secs} s "
                     "— réglage docia_analysis_budget_secs)"
                 )
-                await _finalise_terminal(
-                    state, job, token, session_factory,
-                    done=False, result=None, texte="", raison=raison, purge=False,
-                )
+                # I2 (review) : annulation tardive AVANT l'erreur — jamais
+                # error après un 202 (parité fail_job_fatal Rust l.637-640).
+                if _annule_tardivement(state, analysis_id):
+                    return await persist_cancelled(state, job, session_factory)
                 await fail_job_fatal(state, job, raison, session_factory)
                 return
             except ProcessorCancelled:
                 return await persist_cancelled(state, job, session_factory)
             except ProcessorSkipped as skipped:
-                if token is not None and token.is_cancelled():
+                if _annule_tardivement(state, analysis_id):
                     return await persist_cancelled(state, job, session_factory)
                 return await persist_skipped(state, job, skipped.reason, session_factory)
             except ProcessorFatal as fatal:
-                if token is not None and token.is_cancelled():
+                if _annule_tardivement(state, analysis_id):
                     return await persist_cancelled(state, job, session_factory)
+                # C2 (review) : le Fatal OUVRE le breaker (raison_breaker,
+                # parité worker.rs l.693-706) — sinon jamais ouvert (I7 Rust :
+                # panne → claims bloqués, jobs préservés).
+                raison_breaker(state, fatal.args[0])
                 return await fail_job_fatal(state, job, fatal.args[0], session_factory)
             except ProcessorOther as other:
-                if token is not None and token.is_cancelled():
+                if _annule_tardivement(state, analysis_id):
                     return await persist_cancelled(state, job, session_factory)
                 return await fail_job(state, job, other.args[0], session_factory)
+            except Exception as err:
+                # I1 (review) : incident non-Processor (ex. profil malformé en
+                # base) = panic du processeur → Other → retry, JAMAIS de job
+                # bloqué running pour toujours (parité catch_unwind Rust).
+                if isinstance(err, asyncio.CancelledError):
+                    raise
+                if _annule_tardivement(state, analysis_id):
+                    return await persist_cancelled(state, job, session_factory)
+                return await fail_job(
+                    state, job, f"panic du processeur : {err}", session_factory
+                )
     finally:
         state.running_tasks.pop(analysis_id, None)
 
-    await _finalise_terminal(
-        state, job, token, session_factory,
-        done=True, result=result, texte=texte, raison=None, purge=False,
-    )
+    if _annule_tardivement(state, analysis_id):
+        return await persist_cancelled(state, job, session_factory)
+    return await persist_success(state, job, result, texte, session_factory)
 
 
 async def worker_loop(state: AppState, session_factory) -> None:
     """Boucle principale : reset orphelins → sweep immédiat → ticks isolés
     (2 s) + sweep rétention toutes les 24 h + réconciliation settings."""
-    await reset_orphans(session_factory)
     try:
+        await reset_orphans(session_factory)
         await sweep_retention(session_factory, state.snapshot().result_retention_days)
-    except Exception as err:  # premier sweep : jamais bloquant au boot
-        logger.warning("⚠️ Sweep initial échoué : %s", err)
+    except Exception as err:  # boot dégradé : la boucle SURVIT (I7b review)
+        logger.warning("⚠️ Boot worker dégradé (reset/sweep KO) : %s", err)
     next_sweep = time.monotonic() + SWEEP_INTERVAL
     logger.info("🚀 Worker doc-ia démarré (poll=%ds, sweep=%ds)", POLL_INTERVAL, SWEEP_INTERVAL)
     while True:

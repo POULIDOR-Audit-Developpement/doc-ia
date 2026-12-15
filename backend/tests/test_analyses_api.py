@@ -176,3 +176,38 @@ async def test_403_token_admin_utilisateur(docia_app, mock_hub_auth):
     response = await _get(docia_app, "/api/v1/analyses/x", {"Authorization": "Bearer admin_token"})
     assert response.status_code == 403
     assert response.json() == {"detail": "Accès réservé aux service accounts"}
+
+
+# ── Fix pass revue finale (I1 : POST profil typé strict) ──────────────────
+
+
+async def test_422_profil_categorie_sans_code(docia_client, docia_app):
+    body = _body([
+        _part("file", "doc.pdf", b"%PDF-1.4 x", "application/pdf"),
+        _part("profile", None, b'{"categories":[{"label":"x"}],"fields":[]}'),
+    ])
+    response = await _post(docia_app, body)
+    assert response.status_code == 422
+    assert response.json()["error"].startswith("Profil invalide : ")
+
+
+async def test_422_profil_est_une_liste(docia_client, docia_app):
+    body = _body([
+        _part("file", "doc.pdf", b"%PDF-1.4 x", "application/pdf"),
+        _part("profile", None, b"[]"),
+    ])
+    response = await _post(docia_app, body)
+    assert response.status_code == 422
+    assert response.json()["error"].startswith("Profil invalide : ")
+
+
+async def test_422_profil_type_inconnu(docia_client, docia_app):
+    body = _body([
+        _part("file", "doc.pdf", b"%PDF-1.4 x", "application/pdf"),
+        _part("profile", None,
+              b'{"categories":[{"code":"a","label":"A","description":null}],'
+              b'"fields":[{"name":"x","type":"inconnu","description":null}]}'),
+    ])
+    response = await _post(docia_app, body)
+    assert response.status_code == 422
+    assert response.json()["error"].startswith("Profil invalide : ")

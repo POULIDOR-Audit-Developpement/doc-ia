@@ -227,9 +227,11 @@ def nom_present(installed: list[str], actif: str) -> bool:
 
 
 def parse_llm_json(valeur: Any, profile: dict[str, Any]) -> dict[str, Any]:
-    """Parse GARDÉ de la sortie du modèle : clés absentes → défauts vides,
-    forme non conforme → résultat VIDE (jamais de panic), puis garde
-    anti-hallucination systématique (sanitize_result)."""
+    """Parse GARDÉ de la sortie du modèle — parité serde v0.4.1 (types.rs) :
+    clés ABSENTES → défauts (``confidence`` 0.0, ``alternates``/``warnings``
+    vides, ``value`` null) car le LLM omet fréquemment ces champs ; VALEUR non
+    conforme au type → résultat ENTIER vide (``unwrap_or_default`` Rust), puis
+    garde anti-hallucination systématique (sanitize_result)."""
     resultat: dict[str, Any] = {"classification": [], "fields": {}, "warnings": []}
     if not isinstance(valeur, dict):
         return resultat
@@ -237,13 +239,11 @@ def parse_llm_json(valeur: Any, profile: dict[str, Any]) -> dict[str, Any]:
         classification = valeur.get("classification", [])
         if not isinstance(classification, list):
             return resultat
-        for suggestion in classification:
-            _valider_suggestion(suggestion)
-        fields = valeur.get("fields", {})
-        if not isinstance(fields, dict):
+        classification = [_suggestion_serde(s) for s in classification]
+        fields_bruts = valeur.get("fields", {})
+        if not isinstance(fields_bruts, dict):
             return resultat
-        for champ in fields.values():
-            _valider_champ(champ)
+        fields = {k: _champ_serde(v) for k, v in fields_bruts.items()}
         warnings = valeur.get("warnings", [])
         if not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings):
             return resultat
@@ -257,27 +257,36 @@ def parse_llm_json(valeur: Any, profile: dict[str, Any]) -> dict[str, Any]:
     return sanitize_result(resultat, profile)
 
 
-def _valider_suggestion(suggestion: Any) -> None:
+def _suggestion_serde(suggestion: Any) -> dict[str, Any]:
+    """Miroir Suggestion serde (tous champs defaulted, types.rs l.68-97) :
+    clés absentes → défauts ; type non conforme → TypeError (vide tout,
+    comme serde unwrap_or_default)."""
     if not isinstance(suggestion, dict):
         raise TypeError("suggestion non-objet")
-    if not isinstance(suggestion.get("code"), str):
+    code = suggestion.get("code", "")
+    if not isinstance(code, str):
         raise TypeError("code non-str")
-    confidence = suggestion.get("confidence")
+    confidence = suggestion.get("confidence", 0.0)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         raise TypeError("confidence non-numérique")
     alternates = suggestion.get("alternates", [])
     if not isinstance(alternates, list):
         raise TypeError("alternates non-liste")
-    for alternate in alternates:
-        _valider_suggestion(alternate)
+    return {
+        "code": code,
+        "confidence": confidence,
+        "alternates": [_suggestion_serde(a) for a in alternates],
+    }
 
 
-def _valider_champ(champ: Any) -> None:
+def _champ_serde(champ: Any) -> dict[str, Any]:
+    """Miroir FieldSuggestion serde : value null par défaut, confidence 0.0."""
     if not isinstance(champ, dict):
         raise TypeError("champ non-objet")
     valeur = champ.get("value")
     if valeur is not None and not isinstance(valeur, str):
         raise TypeError("value ni str ni null")
-    confidence = champ.get("confidence")
+    confidence = champ.get("confidence", 0.0)
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         raise TypeError("confidence non-numérique")
+    return {"value": valeur, "confidence": confidence}

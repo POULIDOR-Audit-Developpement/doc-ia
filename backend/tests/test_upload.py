@@ -125,3 +125,14 @@ async def test_multipart_invalide():
     request.headers = {"content-type": "text/plain"}
     with pytest.raises(MultipartInvalide):
         await streamer_fichier(request, 1048576)
+
+
+async def test_profile_trop_gros_refuse(tmp_path):
+    """I4 (review) : le champ profile est borné en mémoire (pas de DoS M2M)."""
+    body = _body([
+        _part("file", "doc.pdf", b"%PDF-1.4 x", "application/pdf"),
+        _part("profile", None, b"x" * (2 * 1048576)),
+    ])
+    request = FakeRequest(body)
+    with pytest.raises(MultipartInvalide):
+        await streamer_fichier(request, 1048576)

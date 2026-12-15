@@ -341,3 +341,124 @@ async def test_annulation_tardive_sur_error(pg_session, sf, state, tmp_path):
     async with sf() as session:
         analysis = (await session.execute(select(Analysis).where(Analysis.id == a_id))).scalar_one()
     assert analysis.status == "cancelled"
+
+
+# ── Fix pass revue finale (C1, C2, I2, I7, I1-worker) ─────────────────────
+
+
+async def test_cancel_token_cree_apres_claim_converge_cancelled(
+    pg_session, sf, state, tmp_path
+):
+    """C1 (review) : la route cancel CRÉE le token s'il est absent — la
+    finalisation doit re-lire le registre FRAÎCHEMENT (annulation_tardive
+    Rust worker.rs l.487-495) : jamais done/error après un 202."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+
+    def chat_puis_cancel():
+        # Simule la route cancel : crée le token PENDANT l'appel LLM.
+        token = CancellationToken()
+        state.cancel_tokens[a_id] = token
+        token.cancel()
+        return LLM_OK
+
+    state.ollama.chat_v_result = chat_puis_cancel
+    await worker.run_once(state, sf)
+    async with sf() as session:
+        analysis = (await session.execute(select(Analysis).where(Analysis.id == a_id))).scalar_one()
+    assert analysis.status == "cancelled"   # PAS done
+
+
+async def test_fatal_ouvre_breaker_panne(pg_session, sf, state, tmp_path):
+    """C2 (review) : un Fatal « ollama_5xx » ouvre le breaker (raison panne)."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+    state.ollama.chat_v_result = lambda: OllamaStatut(500, "boom")
+    await worker.run_once(state, sf)
+    assert state.breaker.open is True
+    assert state.breaker.reason == "panne"
+
+
+async def test_budget_n_ouvre_pas_breaker(pg_session, sf, state, tmp_path):
+    """budget_depasse → breaker NON ouvert (parité raison_breaker Rust)."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+    state.settings = _rs_1s_budget(state)
+
+    async def chat_lent(*a, **k):
+        await asyncio.sleep(3)
+        return LLM_OK
+
+    state.ollama.chat_json_v = chat_lent
+    await worker.run_once(state, sf)
+    assert state.breaker.open is False
+
+
+async def test_budget_timeout_apres_cancel_converge_cancelled(
+    pg_session, sf, state, tmp_path
+):
+    """I2 (review) : budget dépassé APRÈS une annulation → cancelled (jamais
+    error — pas de double finalisation)."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+    state.settings = _rs_1s_budget(state)
+    token = CancellationToken()
+    state.cancel_tokens[a_id] = token
+
+    async def chat_lent_puis_annule(*a, **k):
+        await asyncio.sleep(0.3)
+        token.cancel()
+        await asyncio.sleep(5)
+        return LLM_OK
+
+    state.ollama.chat_json_v = chat_lent_puis_annule
+    await worker.run_once(state, sf)
+    async with sf() as session:
+        analysis = (await session.execute(select(Analysis).where(Analysis.id == a_id))).scalar_one()
+    assert analysis.status == "cancelled"   # PAS error
+
+
+async def test_profil_malforme_ne_bloque_pas_le_job(pg_session, sf, state, tmp_path):
+    """I1 (review) : profil non conforme en base (vieux dépôt) → l'incident
+    est traité en Other (retry/backoff) — job JAMAIS bloqué running."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+    async with sf() as session:
+        analysis = await session.get(Analysis, a_id)
+        analysis.profile = {"fields": [{"name": "x"}]}   # champ sans type
+        await session.commit()
+    await worker.run_once(state, sf)
+    async with sf() as session:
+        job = (await session.execute(select(Job).where(Job.id == j_id))).scalar_one()
+    assert job.state == "pending"
+    assert job.attempts == 1
+
+
+async def test_persist_echec_requeue(pg_session, sf, state, tmp_path, monkeypatch):
+    """I7a (review) : échec d'ÉCRITURE de la persistance → re-queue (jamais
+    job running pour toujours)."""
+    a_id, j_id = await _seed(pg_session, state, tmp_path)
+
+    async def persist_ko(*a, **k):
+        raise RuntimeError("DB un instant injoignable")
+
+    monkeypatch.setattr(worker, "persist_success", persist_ko)
+    await worker.run_once(state, sf)
+    async with sf() as session:
+        job = (await session.execute(select(Job).where(Job.id == j_id))).scalar_one()
+    assert job.state == "pending"
+    assert job.attempts == 1
+
+
+async def test_worker_loop_survit_reset_orphans_ko(pg_session, sf, state, monkeypatch):
+    """I7b (review) : reset_orphans KO au boot → la boucle SURVIT."""
+    async def reset_ko(session_factory):
+        raise RuntimeError("PG injoignable au boot")
+
+    monkeypatch.setattr(worker, "reset_orphans", reset_ko)
+
+    async def fake_loop_inner(state, session_factory):
+        return "tick"
+
+    monkeypatch.setattr(worker, "run_once", fake_loop_inner)
+    task = asyncio.create_task(worker.worker_loop(state, sf))
+    await asyncio.sleep(0.3)
+    assert not task.done()                    # la boucle a survécu
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

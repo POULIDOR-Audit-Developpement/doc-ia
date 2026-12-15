@@ -64,8 +64,31 @@ CATALOG: dict[str, dict[str, Any]] = {
 }
 
 
-def build_defaults(cfg: Config) -> dict[str, Any]:
-    """Défauts du snapshot : codés (parité from_config Rust) + env via Config."""
+def build_defaults(cfg: Config | None = None) -> dict[str, Any]:
+    """Défauts du snapshot. cfg=None → défauts CODE (env vide) : référence du
+    GET settings pour distinguer ``default`` de ``env`` (parité settings.rs
+    l.379 : Config::from_map(&BTreeMap::new()))."""
+    if cfg is None:
+        return {
+            "docia_max_concurrent_analyses": 1,
+            "docia_worker_enabled": True,
+            "docia_analysis_budget_secs": 450,
+            "docia_prompt_max_chars": 24000,
+            "docia_llm_num_ctx": 16384,
+            "docia_model": "docia-llm",
+            "docia_temperature": 0.1,
+            "docia_llm_timeout_secs": 180,
+            "docia_prompt_system": PROMPT_SYSTEM_DEFAULT,
+            "docia_ocr_lang": "fra",
+            "docia_ocr_dpi": 300,
+            "docia_vision_dpi": 100,
+            "docia_scan_threshold_chars": 20,
+            "docia_text_page_timeout_secs": 30,
+            "docia_min_text_chars": 200,
+            "docia_text_max_bytes": 2097152,
+            "docia_max_file_bytes": 52428800,
+            "docia_result_retention_days": 90,
+        }
     return {
         "docia_max_concurrent_analyses": cfg.max_concurrent_analyses,
         "docia_worker_enabled": True,

@@ -158,6 +158,11 @@ async def streamer_fichier(request: Any, limite_bytes: int) -> tuple[str, str]:
                 )
             handle.write(chunk)
         elif ctx["name"] == "profile":
+            # I4 (review) : le profile est accumulé EN RAM — cap 1 Mo (aucun
+            # appelant du parc n'en envoie davantage ; DoS M2M écarté).
+            ctx["profile_size"] = ctx.get("profile_size", 0) + (end - start)
+            if ctx["profile_size"] > 1048576:
+                raise MultipartInvalide()
             ctx["profile_parts"].append(chunk)
             ctx["profile_seen"] = True
 

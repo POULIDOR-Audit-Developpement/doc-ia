@@ -125,9 +125,17 @@ async def test_gate_composite(pg_m2m, pg_admin, pg_viewer, pg_anon, pg_app, mock
     sa = create_mock_token(username="sa_gedam", app_role="service", token_type="m2m")
     admin = create_mock_token(username="admin", app_role="admin")
     viewer = create_mock_token(username="viewer", app_role="viewer")
-    mock_hub_auth.decode_token.side_effect = lambda token: {
-        "m2m_token": sa, "admin_token": admin, "viewer_token": viewer,
-    }.get(token, viewer)
+    sans_role = create_mock_token(username="x", app_role=None)
+
+    def route_token(token):
+        return {
+            "m2m_token": sa,
+            "admin_token": admin,
+            "viewer_token": viewer,
+            "sansrole_token": sans_role,
+        }.get(token, viewer)
+
+    mock_hub_auth.decode_token.side_effect = route_token
 
     ok_m2m = await pg_m2m.get("/api/v1/models")
     assert ok_m2m.status_code == 200, ok_m2m.text
@@ -136,9 +144,15 @@ async def test_gate_composite(pg_m2m, pg_admin, pg_viewer, pg_anon, pg_app, mock
     refus = await pg_viewer.get("/api/v1/models")
     assert refus.status_code == 403
     assert refus.json() == {"detail": "Rôle insuffisant. Requis: admin, Actuel: viewer"}
+    # token sans rôle app → 403 « aucun »
+    sans = await pg_viewer.get(
+        "/api/v1/models", headers={"Authorization": "Bearer sansrole_token"}
+    )
+    assert sans.status_code == 403
+    assert sans.json() == {"detail": "Rôle insuffisant. Requis: admin, Actuel: aucun"}
+    # I5 : token ABSENT → 401 socle (pas 403)
     anon = await pg_anon.get("/api/v1/models")
-    assert anon.status_code == 403
-    assert anon.json() == {"detail": "Rôle insuffisant. Requis: admin, Actuel: aucun"}
+    assert anon.status_code == 401
 
 
 # ── Models ────────────────────────────────────────────────────────────────
@@ -463,3 +477,37 @@ async def test_engine_probes(pg_m2m, pg_admin, pg_app):
 
 # besoin système pour test_cancel purge
 import os  # noqa: E402
+
+
+async def test_settings_source_env_vs_defaut_code(pg_admin, pg_app, monkeypatch):
+    """I3 (review) : `source: env` quand une variable DOCIA_* écrase le
+    défaut CODE ; `defaults` retourne les défauts CODE (pas les valeurs env)."""
+    monkeypatch.setenv("DOCIA_MODEL", "modele-env")
+    from config import Config
+    from settings import apply_db_overrides
+
+    cfg = Config.from_env()
+    pg_app.state.docia.config = cfg
+    rs, _ = apply_db_overrides(cfg, [])
+    pg_app.state.docia.store_settings(rs)
+    response = await pg_admin.get("/api/v1/admin/settings")
+    data = response.json()
+    assert data["settings"]["docia_model"]["source"] == "env"
+    assert data["defaults"]["docia_model"] == "docia-llm"   # défaut CODE
+
+
+async def test_composite_token_invalide_401(pg_app, mock_hub_auth):
+    """I5 (review) : token PRÉSENT mais invalide → 401 socle (pas 403)."""
+    from fastapi import HTTPException
+
+    def decode_pourri(token):
+        raise HTTPException(status_code=401, detail="Token invalide ou expiré")
+
+    mock_hub_auth.decode_token.side_effect = decode_pourri
+    async with AsyncClient(
+        transport=ASGITransport(app=pg_app), base_url="http://test"
+    ) as ac:
+        response = await ac.get(
+            "/api/v1/models", headers={"Authorization": "Bearer pourri"}
+        )
+    assert response.status_code == 401

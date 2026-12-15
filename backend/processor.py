@@ -149,7 +149,9 @@ async def process(app_state, analysis_id: str, profile: dict, source_path: Path,
     with tmp:
         travail = Path(tmp.name) / "source"
         try:
-            travail.write_bytes(Path(source_path).read_bytes())
+            import shutil
+
+            await asyncio.to_thread(shutil.copyfile, source_path, travail)
         except OSError as err:
             raise ProcessorOther(f"copie du fichier source impossible : {err}") from err
         # Checkpoint 1 : annulé pendant la file → sortie gratuite.
