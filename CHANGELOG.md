@@ -1,8 +1,8 @@
-# Changelog
+# Changelog - Doc IA
 
 ## [1.0.1] - 2026-12-18
 
-- Sync copie hub_mcp → 0.17.0 (profils durcis : 3 outils full-only + marqueur X-Hub-Via) — source hub-mcp publique (AGPL).
+- Sync copie hub_mcp → **0.17.0 durci** (profils actifs : everyday=21/support=46/full=66 — 3 outils full-only + marqueur X-Hub-Via) — source hub-mcp publique (AGPL). ⚠️ format opencode `mcp.servers.*` + clé `disabled` non standard du parc (à faire valider, risque MCP inerte).
 
 ## [1.0.0] - 2026-12-15
 
@@ -41,11 +41,6 @@ Spec : docs/superpowers/specs/2026-12-15-portage-fastapi-design.md.
   partenaire) ; backup coffre préalable conservé dans APPS_archives/.
 - Ollama réutilisé tel quel (image + volume) : aucun re-téléchargement du GGUF.
 
-# Changelog
-
-## [1.0.1] - 2026-12-18
-
-- Sync copie hub_mcp → 0.17.0 (profils durcis : 3 outils full-only + marqueur X-Hub-Via) — source hub-mcp publique (AGPL). - Doc IA
 
 Historique des modifications de l'application.
 
