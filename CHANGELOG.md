@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.0.1] - 2026-12-18
+
+- Sync copie hub_mcp → 0.17.0 (profils durcis : 3 outils full-only + marqueur X-Hub-Via) — source hub-mcp publique (AGPL).
+
 ## [1.0.0] - 2026-12-15
 
 ### Portage majeur — reconstruction sur le template FastAPI
@@ -37,7 +41,11 @@ Spec : docs/superpowers/specs/2026-12-15-portage-fastapi-design.md.
   partenaire) ; backup coffre préalable conservé dans APPS_archives/.
 - Ollama réutilisé tel quel (image + volume) : aucun re-téléchargement du GGUF.
 
-# Changelog - Doc IA
+# Changelog
+
+## [1.0.1] - 2026-12-18
+
+- Sync copie hub_mcp → 0.17.0 (profils durcis : 3 outils full-only + marqueur X-Hub-Via) — source hub-mcp publique (AGPL). - Doc IA
 
 Historique des modifications de l'application.
 
